@@ -25,10 +25,12 @@ import {
   getGithubAppConfig,
   getSanitizedIntegrationStatus,
   getValidGithubAccessToken,
+  linkGithubInstallation,
   listAuthorizedRepositories,
   markGithubConnecting,
   markGithubConnectionFailed,
   updateSelectedRepositories,
+  verifyAndLinkGithubInstallation,
 } from './server/credential-manager.ts';
 import {
   applyImportantRepoFixes,
@@ -509,10 +511,10 @@ export function createApp() {
       const scopeMode = req.body?.scopeMode === 'public' ? 'public' : 'full';
       const useGithubApp = Boolean(ghConfig.appConfigured);
 
-      if (!ghConfig.configured || !ghConfig.clientId) {
+      if (!ghConfig.configured && !ghConfig.appConfigured) {
         res.status(400).json({
           error:
-            'GitHub integration credentials are not configured on this server yet (GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET or GITHUB_APP_CLIENT_ID/GITHUB_APP_CLIENT_SECRET). Public GitHub URLs can still be scanned and previewed in Action Center without connecting an account.',
+            'GitHub integration credentials are not configured on this server yet (GITHUB_APP_SLUG or GITHUB_APP_ID/GITHUB_APP_PRIVATE_KEY or GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET).',
           capabilities: buildCapabilities(),
         });
         return;
@@ -525,21 +527,23 @@ export function createApp() {
           provider: useGithubApp ? 'github_app' : 'github_oauth',
         });
         const callbackUrl = `${getAppUrl()}/api/integrations/github/callback`;
-        const params = new URLSearchParams({
-          client_id: ghConfig.clientId,
-          redirect_uri: callbackUrl,
-          state,
-        });
-        if (!useGithubApp) {
-          params.set(
-            'scope',
-            scopeMode === 'full' ? 'read:user repo' : 'read:user public_repo',
-          );
+        let authorizeUrl: string | null = null;
+        if (ghConfig.clientId) {
+          const params = new URLSearchParams({
+            client_id: ghConfig.clientId,
+            redirect_uri: callbackUrl,
+            state,
+          });
+          if (!useGithubApp) {
+            params.set(
+              'scope',
+              scopeMode === 'full' ? 'read:user repo' : 'read:user public_repo',
+            );
+          }
+          authorizeUrl = `${GITHUB_AUTHORIZE_URL}?${params.toString()}`;
         }
-
-        const authorizeUrl = `${GITHUB_AUTHORIZE_URL}?${params.toString()}`;
         const installUrl = ghConfig.appSlug
-          ? `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new`
+          ? `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new?state=${encodeURIComponent(state)}`
           : null;
 
         recordServerAudit(
@@ -573,12 +577,123 @@ export function createApp() {
     async (req, res) => {
       const code = typeof req.query['code'] === 'string' ? req.query['code'] : '';
       const state = typeof req.query['state'] === 'string' ? req.query['state'] : '';
+      const queryInstId =
+        typeof req.query['installation_id'] === 'string'
+          ? req.query['installation_id']
+          : '';
+      const setupAction =
+        typeof req.query['setup_action'] === 'string'
+          ? req.query['setup_action']
+          : '';
       const oauthError =
         typeof req.query['error_description'] === 'string'
           ? req.query['error_description']
           : typeof req.query['error'] === 'string'
             ? req.query['error']
             : '';
+
+      // Direct GitHub App installation callback (post-install Setup URL with installation_id)
+      if (queryInstId) {
+        if (!/^\d+$/.test(queryInstId)) {
+          res
+            .status(400)
+            .type('html')
+            .send(
+              `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:32px;"><h2>Invalid Installation ID</h2><p>Expected a numeric installation ID.</p><a href="/?integration=github&status=error">Return to HACKERA</a></body></html>`,
+            );
+          return;
+        }
+
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const session = getSessionInfo(sid);
+        const verifiedState = state ? verifyOAuthState(state) : null;
+        const targetUid = verifiedState?.uid ?? null;
+
+        try {
+          const result = await verifyAndLinkGithubInstallation({
+            installationId: queryInstId,
+            uid: targetUid,
+            state: state || null,
+            login: session?.githubLogin ?? null,
+          });
+
+          recordServerAudit(
+            result.uid,
+            'github.app.installed',
+            result.accountLogin,
+            'success',
+            `Installation: ${result.installationId}, Repos: ${result.repoCount}`,
+          );
+
+          res.type('html').send(`<!doctype html><html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HACKERA — GitHub App Installed</title>
+</head>
+<body style="font-family:Inter,sans-serif;padding:32px;color:#25251F;background:#FFFFFF;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:80vh;text-align:center;">
+  <div style="max-width:440px;background:#F8FAFB;border:1px solid #E2E8F0;border-radius:16px;padding:32px;">
+    <h2 style="margin:0 0 12px;font-size:20px;color:#1B4D3E;">GitHub App Connected</h2>
+    <p style="margin:0 0 20px;font-size:14px;color:#64748B;">Installation #${escapeHtml(queryInstId)} verified for @${escapeHtml(result.accountLogin)}. Returning to HACKERA…</p>
+    <a id="return-link" href="/?integration=github&status=connected" style="display:inline-block;background:#1B4D3E;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;">Return to HACKERA</a>
+  </div>
+  <script>
+    (function() {
+      var messageSent = false;
+      try {
+        if (window.opener && window.opener !== window) {
+          window.opener.postMessage(${safeInlineJson({
+            type: 'GITHUB_APP_INSTALLATION_RESULT',
+            ok: true,
+            installationId: queryInstId,
+            setupAction: setupAction || 'install',
+            login: result.accountLogin,
+            state: result.state,
+          })}, window.location.origin);
+          messageSent = true;
+          setTimeout(function() { window.close(); }, 350);
+        }
+      } catch (e) {}
+
+      if (!messageSent || !window.opener) {
+        setTimeout(function() {
+          window.location.href = '/?integration=github&status=connected';
+        }, 800);
+      }
+    })();
+  </script>
+</body></html>`);
+          return;
+        } catch (err) {
+          const errMsg =
+            err instanceof Error
+              ? err.message
+              : 'Failed to verify GitHub App installation.';
+          res.status(400).type('html').send(`<!doctype html><html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HACKERA — Installation Error</title>
+</head>
+<body style="font-family:Inter,sans-serif;padding:32px;color:#25251F;background:#FFFFFF;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:80vh;text-align:center;">
+  <div style="max-width:440px;background:#FFF1F2;border:1px solid #FECDD3;border-radius:16px;padding:32px;">
+    <h2 style="margin:0 0 12px;font-size:20px;color:#9F1239;">Installation Failed</h2>
+    <p style="margin:0 0 20px;font-size:14px;color:#881337;">${escapeHtml(errMsg)}</p>
+    <a href="/?integration=github&status=error" style="display:inline-block;background:#9F1239;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;">Return to HACKERA</a>
+  </div>
+  <script>
+    if (window.opener && window.opener !== window) {
+      window.opener.postMessage(${safeInlineJson({
+        type: 'GITHUB_APP_INSTALLATION_RESULT',
+        ok: false,
+        error: errMsg,
+      })}, window.location.origin);
+    }
+  </script>
+</body></html>`);
+          return;
+        }
+      }
 
       const verifiedState = state ? verifyOAuthState(state) : null;
 
@@ -683,6 +798,7 @@ export function createApp() {
               ? tokenJson.refresh_token_expires_in
               : null,
           scope: tokenJson.scope ?? null,
+          installationId: queryInstId || null,
         });
 
         // Also populate HACKERA cookie session so /api/github/* routes work seamlessly
@@ -704,15 +820,43 @@ export function createApp() {
           'github.integration.connected',
           authResult.login,
           'success',
-          `State: ${authResult.state}`,
+          `State: ${authResult.state}, Installation: ${authResult.installationId || 'none'}`,
         );
+
+        // If app is not installed yet on GitHub and we have an appSlug, redirect popup to installation page
+        if (!authResult.installationId && ghConfig.appSlug) {
+          const installUrl = `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new`;
+          res.type('html').send(`<!doctype html><html>
+  <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
+    <p>GitHub authorized for @${escapeHtml(authResult.login)}. Redirecting to select repositories for Hackera v2…</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${safeInlineJson({
+          type: 'GITHUB_APP_OAUTH_RESULT',
+          ok: true,
+          state: authResult.state,
+          login: authResult.login,
+          needsInstallation: true,
+        })}, window.location.origin);
+      }
+      window.location.href = ${safeInlineJson(installUrl)};
+    </script>
+  </body></html>`);
+          return;
+        }
 
         res.type('html').send(`<!doctype html><html>
   <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
     <p>GitHub authorized for @${escapeHtml(authResult.login)}. Returning to HACKERA…</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: true, state: authResult.state, login: authResult.login })}, window.location.origin);
+        window.opener.postMessage(${safeInlineJson({
+          type: 'GITHUB_APP_OAUTH_RESULT',
+          ok: true,
+          state: authResult.state,
+          login: authResult.login,
+          installationId: authResult.installationId,
+        })}, window.location.origin);
         window.close();
       } else {
         window.location.href = '/';
@@ -765,7 +909,13 @@ export function createApp() {
         ? req.body.selectedRepos.filter((r: unknown): r is string => typeof r === 'string')
         : [];
       try {
-        const selectedRepos = await updateSelectedRepositories(req.user!.uid, rawList);
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const session = getSessionInfo(sid);
+        const selectedRepos = await updateSelectedRepositories(
+          req.user!.uid,
+          rawList,
+          session?.accessToken ?? null,
+        );
         recordServerAudit(
           req.user!.uid,
           'github.repos.selection',
@@ -774,8 +924,11 @@ export function createApp() {
           'Updated selected repositories',
         );
         res.json({ selectedRepos });
-      } catch {
-        res.status(500).json({ error: 'Failed to save repository selection.' });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'Failed to save repository selection.',
+        });
       }
     },
   );

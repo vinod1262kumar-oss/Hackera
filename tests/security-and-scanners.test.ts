@@ -1,4 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import crypto from 'node:crypto';
+import {
+  fetchInstallationDetails,
+  getGithubAppConfig,
+  getSanitizedIntegrationStatus,
+  linkGithubInstallation,
+  markGithubConnecting,
+  markGithubConnectionFailed,
+  updateSelectedRepositories,
+  verifyAndLinkGithubInstallation,
+} from '../server/credential-manager.ts';
 import {
   consumeOAuthState,
   createOAuthState,
@@ -477,5 +488,250 @@ describe('HACKERA Security & Scanner Engine', () => {
       'rejectUnauthorized: true',
     );
   });
+
+  describe('HACKERA GitHub App Installation & Connection Suite', () => {
+    it('detects existing GitHub App installation and retrieves authorized repositories', async () => {
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+          if (String(url).includes('/user/installations?')) {
+            return {
+              ok: true,
+              json: async () => ({
+                total_count: 1,
+                installations: [
+                  {
+                    id: 8849201,
+                    app_slug: 'hackera-v2',
+                    permissions: {
+                      contents: 'write',
+                      pull_requests: 'write',
+                      metadata: 'read',
+                    },
+                    repository_selection: 'selected',
+                  },
+                ],
+              }),
+            } as unknown as Response;
+          }
+          if (String(url).includes('/user/installations/8849201/repositories')) {
+            return {
+              ok: true,
+              json: async () => ({
+                total_count: 2,
+                repositories: [
+                  {
+                    id: 101,
+                    full_name: 'testuser/secure-app',
+                    name: 'secure-app',
+                    owner: { login: 'testuser' },
+                    private: true,
+                    default_branch: 'main',
+                    language: 'TypeScript',
+                    updated_at: '2026-12-10T00:00:00Z',
+                    html_url: 'https://github.com/testuser/secure-app',
+                    permissions: { push: true, pull: true, admin: false },
+                  },
+                  {
+                    id: 102,
+                    full_name: 'testuser/api-backend',
+                    name: 'api-backend',
+                    owner: { login: 'testuser' },
+                    private: false,
+                    default_branch: 'master',
+                    language: 'Go',
+                    updated_at: '2026-12-11T00:00:00Z',
+                    html_url: 'https://github.com/testuser/api-backend',
+                    permissions: { push: true, pull: true, admin: true },
+                  },
+                ],
+              }),
+            } as unknown as Response;
+          }
+          return { ok: false, status: 404 } as unknown as Response;
+        });
+
+        const inst = await fetchInstallationDetails('mock_valid_user_token');
+        expect(inst.installationId).toBe('8849201');
+        expect(inst.permissions.contents).toBe('write');
+        expect(inst.permissions.pull_requests).toBe('write');
+        expect(inst.repositories.length).toBe(2);
+        expect(inst.repositories[0].fullName).toBe('testuser/secure-app');
+        expect(inst.repositories[1].fullName).toBe('testuser/api-backend');
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('handles direct installation callbacks and links installation ID securely', async () => {
+      const testUid = 'user_test_link_inst_1';
+      await markGithubConnecting(testUid);
+
+      const linkRes = await linkGithubInstallation({
+        installationId: '9922001',
+        uid: testUid,
+      });
+
+      expect(linkRes.linked).toBe(true);
+      expect(linkRes.uid).toBe(testUid);
+
+      const status = await getSanitizedIntegrationStatus(testUid);
+      expect(status.installationId).toBe('9922001');
+      expect(status.manageInstallationUrl).toContain('9922001');
+    });
+
+    it('handles authorization failures gracefully and updates integration state', async () => {
+      const testUid = 'user_test_auth_fail_1';
+      await markGithubConnectionFailed(testUid, 'User cancelled GitHub OAuth authorization.');
+
+      const status = await getSanitizedIntegrationStatus(testUid);
+      expect(status.state).toBe('connection_failed');
+      expect(status.lastError).toContain('cancelled');
+      expect(status.canCreatePullRequests).toBe(false);
+    });
+
+    it('sanitizes and restricts repository selection to authorized repositories', async () => {
+      const testUid = 'user_test_repo_select_1';
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+          if (String(url).includes('/repositories')) {
+            return {
+              ok: true,
+              json: async () => ({
+                repositories: [
+                  {
+                    id: 301,
+                    full_name: 'org/allowed-repo',
+                    name: 'allowed-repo',
+                    owner: { login: 'org' },
+                    private: false,
+                    default_branch: 'main',
+                    language: 'TypeScript',
+                    updated_at: '2026-12-01T00:00:00Z',
+                    html_url: 'https://github.com/org/allowed-repo',
+                  },
+                ],
+              }),
+            } as unknown as Response;
+          }
+          if (String(url).includes('/user/installations')) {
+            return {
+              ok: true,
+              json: async () => ({
+                installations: [
+                  {
+                    id: 771122,
+                    app_slug: 'hackera-v2',
+                    permissions: { contents: 'write', pull_requests: 'write' },
+                  },
+                ],
+              }),
+            } as unknown as Response;
+          }
+          return { ok: false, status: 404 } as unknown as Response;
+        });
+
+        const selected = await updateSelectedRepositories(
+          testUid,
+          ['org/allowed-repo', 'evil/unauthorized-repo', 'bad slug format'],
+          'dummy_cookie_token',
+        );
+
+        expect(selected).toContain('org/allowed-repo');
+        expect(selected).not.toContain('evil/unauthorized-repo');
+        expect(selected).not.toContain('bad slug format');
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('configures the expected GitHub App slug default "hackera-v2"', () => {
+      const config = getGithubAppConfig();
+      expect(config.appSlug).toBe('hackera-v2');
+    });
+
+    it('rejects invalid non-numeric installation IDs in verifyAndLinkGithubInstallation', async () => {
+      await expect(
+        verifyAndLinkGithubInstallation({ installationId: 'not-a-number' }),
+      ).rejects.toThrow(/Expected a numeric ID/);
+    });
+
+    it('verifies and links valid GitHub App installation with mock API check', async () => {
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+          if (String(url).includes('/app/installations/999111')) {
+            return {
+              ok: true,
+              json: async () => ({
+                id: 999111,
+                app_slug: 'hackera-v2',
+                account: { login: 'mockowner', name: 'Mock Owner', avatar_url: 'https://example.com/avatar.png' },
+                permissions: { contents: 'write', pull_requests: 'write' },
+              }),
+            } as unknown as Response;
+          }
+          if (String(url).includes('/access_tokens')) {
+            return {
+              ok: true,
+              json: async () => ({
+                token: 'ghs_mock_installation_token_123',
+                expires_at: '2026-12-12T15:00:00Z',
+                permissions: { contents: 'write', pull_requests: 'write' },
+              }),
+            } as unknown as Response;
+          }
+          if (String(url).includes('/installation/repositories')) {
+            return {
+              ok: true,
+              json: async () => ({
+                total_count: 1,
+                repositories: [
+                  {
+                    id: 901,
+                    full_name: 'mockowner/test-repo',
+                    name: 'test-repo',
+                    owner: { login: 'mockowner' },
+                    private: true,
+                    default_branch: 'main',
+                    language: 'TypeScript',
+                    updated_at: '2026-12-12T00:00:00Z',
+                    html_url: 'https://github.com/mockowner/test-repo',
+                    permissions: { push: true, pull: true },
+                  },
+                ],
+              }),
+            } as unknown as Response;
+          }
+          return { ok: false, status: 404 } as unknown as Response;
+        });
+
+        const { privateKey } = crypto.generateKeyPairSync('rsa', {
+          modulusLength: 2048,
+        });
+        const pemKey = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+
+        process.env['GITHUB_APP_ID'] = '12345';
+        process.env['GITHUB_APP_PRIVATE_KEY'] = pemKey;
+
+        const res = await verifyAndLinkGithubInstallation({
+          installationId: '999111',
+          uid: 'user_test_verify_link_1',
+        });
+
+        expect(res.success).toBe(true);
+        expect(res.installationId).toBe('999111');
+        expect(res.accountLogin).toBe('mockowner');
+        expect(res.repoCount).toBe(1);
+        expect(res.repositories[0].fullName).toBe('mockowner/test-repo');
+      } finally {
+        globalThis.fetch = originalFetch;
+        delete process.env['GITHUB_APP_ID'];
+        delete process.env['GITHUB_APP_PRIVATE_KEY'];
+      }
+    });
+  });
 });
+
 

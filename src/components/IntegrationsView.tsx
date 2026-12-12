@@ -49,7 +49,7 @@ const STATE_BADGE_MAP: Record<
     colorClass: 'text-[var(--text-secondary)]',
   },
   connecting: {
-    label: 'Authorizing…',
+    label: 'Installing…',
     colorClass: 'text-[var(--warning)]',
   },
   connected: {
@@ -172,17 +172,24 @@ export function Integrations({
       if (event.origin !== window.location.origin) return;
       if (
         event.data?.type === 'GITHUB_APP_OAUTH_RESULT' ||
+        event.data?.type === 'GITHUB_APP_INSTALLATION_RESULT' ||
         event.data?.type === 'OAUTH_AUTH_SUCCESS' ||
         event.data?.type === 'OAUTH_AUTH_ERROR'
       ) {
         setStartingAuth(false);
         setFallbackAuthorizeUrl(null);
         if (event.data.ok || event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-          setFeedback(
-            event.data.login
-              ? `Connected GitHub as @${event.data.login}.`
-              : 'GitHub connected successfully.',
-          );
+          if (event.data.needsInstallation) {
+            setFeedback(
+              `GitHub account @${event.data.login || 'authorized'} linked! Please complete repository installation on GitHub.`,
+            );
+          } else {
+            setFeedback(
+              event.data.login
+                ? `Connected GitHub as @${event.data.login}.`
+                : 'GitHub connected successfully.',
+            );
+          }
         } else if (event.data.error) {
           setStatusError(String(event.data.error));
         }
@@ -194,52 +201,99 @@ export function Integrations({
     return () => window.removeEventListener('message', handleMessage);
   }, [loadStatus, onDataChanged]);
 
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const search = window.location.search;
+      if (search) {
+        const params = new URLSearchParams(search);
+        if (params.get('integration') === 'github') {
+          const status = params.get('status');
+          const err = params.get('error');
+          if (status === 'connected') {
+            setFeedback('GitHub App installed and connected successfully.');
+            loadStatus();
+            onDataChanged();
+          } else if (status === 'error' && err) {
+            setStatusError(decodeURIComponent(err));
+          }
+          const cleanUrl = window.location.pathname + window.location.hash;
+          window.history.replaceState({}, '', cleanUrl);
+        }
+      }
+    }
+  }, [loadStatus, onDataChanged]);
+
   const handleStartGithubAuth = async () => {
     setStartingAuth(true);
     setStatusError(null);
     setFeedback(null);
     setFallbackAuthorizeUrl(null);
     try {
-      let authorizeUrl: string;
-      // Prefer GitHub App flow if configured, else unified HACKERA OAuth scope flow
+      let targetUrl: string;
+      // In GitHub App mode, open installUrl; fallback to OAuth authorizeUrl only when App mode is not configured
       if (capabilities?.githubAppConfigured) {
         const res = await apiFetch<{
-          authorizeUrl: string;
+          authorizeUrl: string | null;
           installUrl: string | null;
         }>('/api/integrations/github/connect/start', {
           method: 'POST',
           body: JSON.stringify({ scopeMode }),
         });
-        authorizeUrl = res.authorizeUrl;
+        if (!res.installUrl) {
+          throw new Error('GitHub App installation URL is missing. Check GITHUB_APP_SLUG.');
+        }
+        targetUrl = res.installUrl;
       } else if (capabilities?.githubOAuthConfigured) {
         const res = await apiFetch<{ url: string }>(
           `/api/auth/url?scopeMode=${scopeMode}`,
         );
-        authorizeUrl = res.url;
+        targetUrl = res.url;
       } else {
-        const res = await apiFetch<{ authorizeUrl: string }>(
+        const res = await apiFetch<{ authorizeUrl: string; installUrl: string | null }>(
           '/api/integrations/github/connect/start',
           {
             method: 'POST',
             body: JSON.stringify({ scopeMode }),
           },
         );
-        authorizeUrl = res.authorizeUrl;
+        targetUrl = res.installUrl || res.authorizeUrl;
       }
 
       setIntegration((prev) => (prev ? { ...prev, state: 'connecting' } : prev));
-      const width = 620;
-      const height = 740;
+      const isMobile =
+        typeof navigator !== 'undefined' &&
+        /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+      if (isMobile) {
+        window.location.href = targetUrl;
+        return;
+      }
+
+      const width = 640;
+      const height = 760;
       const left = window.screenX + Math.max(0, (window.outerWidth - width) / 2);
       const top = window.screenY + Math.max(0, (window.outerHeight - height) / 2);
       const popup = window.open(
-        authorizeUrl,
-        'hackera-github-oauth',
+        targetUrl,
+        'hackera-github-install',
         `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`,
       );
       if (!popup) {
-        setFallbackAuthorizeUrl(authorizeUrl);
+        setFallbackAuthorizeUrl(targetUrl);
         setStartingAuth(false);
+      } else {
+        const pollInterval = window.setInterval(() => {
+          try {
+            if (popup.closed) {
+              window.clearInterval(pollInterval);
+              setStartingAuth(false);
+              loadStatus();
+            }
+          } catch {
+            window.clearInterval(pollInterval);
+            setStartingAuth(false);
+          }
+        }, 1000);
       }
     } catch (err: unknown) {
       setStatusError(
@@ -617,10 +671,10 @@ export function Integrations({
                 <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>
                   {startingAuth
-                    ? 'Opening GitHub…'
+                    ? (capabilities?.githubAppConfigured ? 'Opening GitHub App…' : 'Opening GitHub…')
                     : currentState === 'reauthorization_required'
                       ? 'Reauthorize GitHub'
-                      : 'Connect GitHub'}
+                      : (capabilities?.githubAppConfigured ? 'Install GitHub App' : 'Connect GitHub')}
                 </span>
               </button>
             ) : (
@@ -635,7 +689,7 @@ export function Integrations({
                     className={`h-3.5 w-3.5 ${loadingRepos ? 'animate-spin' : ''}`}
                     aria-hidden="true"
                   />
-                  <span>Refresh repositories</span>
+                  <span>Refresh Repositories</span>
                 </button>
                 {integration?.manageInstallationUrl && (
                   <a
@@ -645,7 +699,11 @@ export function Integrations({
                     className="glass-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium whitespace-nowrap"
                   >
                     <Settings className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Manage repository access</span>
+                    <span>
+                      {integration.installationId
+                        ? 'Manage GitHub Access'
+                        : 'Install on Repositories'}
+                    </span>
                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   </a>
                 )}
