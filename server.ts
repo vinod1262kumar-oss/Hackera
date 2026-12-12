@@ -5,10 +5,32 @@ import cookieParser from 'cookie-parser';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  explainFindingInPlainEnglish,
+  generateWorkspaceActionGuide,
+  isAiConfigured,
+  summarizeAssessmentPlainly,
+} from './server/ai-advisor.ts';
+import {
   generateFindingPatchWithAi,
   generateVerificationSummary,
   runAiDeepCodeAudit,
 } from './server/aiAnalyzer.ts';
+import {
+  completeGithubAppAuthorization,
+  disconnectGithubIntegration,
+  getGithubAppConfig,
+  getSanitizedIntegrationStatus,
+  getValidGithubAccessToken,
+  listAuthorizedRepositories,
+  markGithubConnecting,
+  markGithubConnectionFailed,
+  updateSelectedRepositories,
+} from './server/credential-manager.ts';
+import {
+  applyImportantRepoFixes,
+  parseRepoSlug,
+  planImportantRepoFixes,
+} from './server/github-autofix.ts';
 import {
   createGitHubPullRequest,
   fetchGitHubUser,
@@ -18,11 +40,27 @@ import {
   fetchUserRepositories,
 } from './server/githubService.ts';
 import {
+  createPreviewText,
+  evaluatePayloadAgainstPolicy,
+  type PolicyRules,
+} from './server/guard.ts';
+import {
+  countAndTrackRecentRequests,
+  deleteServerGuardProject,
+  findPolicyByGuardKey,
+  getLiveGuardEventsForProject,
+  getServerGuardPolicy,
+  issueServerGuardKey,
+  recordServerGuardEvent,
+  upsertServerGuardPolicy,
+} from './server/guardStore.ts';
+import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
   consumeOAuthState,
   createOAuthState,
   deleteSessionToken,
+  getAppUrl,
   getRedirectUri,
   getSessionInfo,
   isAllowedRequestOrigin,
@@ -30,8 +68,14 @@ import {
   saveSessionToken,
 } from './server/oauthHelpers.ts';
 import {
-  runFullSecurityScan,
+  runGithubCheck,
+  runSnippetCheck,
+  runWebsiteCheck,
   type DetectedFinding,
+} from './server/scanner.ts';
+import {
+  runFullSecurityScan,
+  type DetectedFinding as LegacyDetectedFinding,
   type ScannedFileInput,
   verifyPatchDeterministic,
 } from './server/scanners.ts';
@@ -43,8 +87,10 @@ import {
   parseGitHubRepoInput,
   recordServerAudit,
   requireFirebaseAuth,
+  signOAuthState,
   validateBranchName,
   validateRepoFilePath,
+  verifyOAuthState,
 } from './server/security.ts';
 
 const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
@@ -64,23 +110,167 @@ const STATE_COOKIE_BASE = {
   path: '/auth/callback',
 };
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+
+function buildCapabilities() {
+  const ghConfig = getGithubAppConfig();
+  const callbackPath = ghConfig.appConfigured
+    ? '/api/integrations/github/callback'
+    : '/auth/callback';
+  return {
+    zeroSecretMode: true,
+    aiConfigured: isAiConfigured(),
+    aiProvider: 'Google Gemini (HACKERA Managed)',
+    githubAppConfigured: ghConfig.appConfigured,
+    githubOAuthConfigured: ghConfig.oauthConfigured,
+    githubConfigured: ghConfig.configured,
+    githubCallbackUrl: `${getAppUrl()}${callbackPath}`,
+    githubAppCallbackUrl: `${getAppUrl()}/api/integrations/github/callback`,
+    githubOAuthCallbackUrl: `${getAppUrl()}/auth/callback`,
+  };
+}
+
+function sanitizePolicyRules(raw: unknown): PolicyRules {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const maxCharsRaw = Number(obj['maxPayloadChars']);
+  const rateRaw = Number(obj['rateLimitPerMin']);
+  const budgetRaw = Number(obj['monthlyAiBudgetUsd']);
+  return {
+    blockPromptInjection: obj['blockPromptInjection'] !== false,
+    redactPii: obj['redactPii'] !== false,
+    blockSecretLeakage: obj['blockSecretLeakage'] !== false,
+    maxPayloadChars:
+      Number.isFinite(maxCharsRaw) && maxCharsRaw >= 256 && maxCharsRaw <= 200_000
+        ? Math.floor(maxCharsRaw)
+        : 16000,
+    rateLimitPerMin:
+      Number.isFinite(rateRaw) && rateRaw >= 1 && rateRaw <= 10_000
+        ? Math.floor(rateRaw)
+        : 60,
+    monthlyAiBudgetUsd:
+      Number.isFinite(budgetRaw) && budgetRaw >= 1 && budgetRaw <= 100_000
+        ? Math.floor(budgetRaw)
+        : 100,
+    allowedOrigins:
+      typeof obj['allowedOrigins'] === 'string'
+        ? obj['allowedOrigins'].slice(0, 1000)
+        : '',
+  };
+}
+
+async function resolveGithubAccessToken(req: AuthenticatedRequest): Promise<string | null> {
+  if (req.user?.uid) {
+    const unified = await getValidGithubAccessToken(req.user.uid);
+    if (unified.token) return unified.token;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSessionInfo(sid);
+  return session?.accessToken ?? null;
+}
+
 export function createApp() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(applySecurityHeaders);
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
 
   const apiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60, keyPrefix: 'api' });
-  const aiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20, keyPrefix: 'ai' });
+  const aiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 25, keyPrefix: 'ai' });
 
+  // Public health check
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'hackera' });
+    res.json({ ok: true, status: 'ok', service: 'hackera' });
   });
+
+  // System capabilities for signed-in users
+  app.get('/api/system/capabilities', requireFirebaseAuth, (_req, res) => {
+    res.json(buildCapabilities());
+  });
+
+  // =========================================================================
+  // LIVE API & AI RUNTIME GUARDRAIL ENDPOINT (Key-authenticated)
+  // =========================================================================
+  app.post('/api/v1/guard', async (req, res) => {
+    const rawHeader = req.headers['x-hackera-key'] ?? req.headers['x-nexora-key'];
+    const apiKey = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+    if (!apiKey || (!apiKey.startsWith('hk_live_') && !apiKey.startsWith('nxr_live_'))) {
+      res.status(401).json({ error: 'Missing or invalid x-hackera-key header.' });
+      return;
+    }
+
+    const payload = typeof req.body?.payload === 'string' ? req.body.payload : '';
+    if (!payload) {
+      res.status(400).json({ error: 'Request body must include a string "payload" field.' });
+      return;
+    }
+
+    const policy = findPolicyByGuardKey(apiKey);
+    if (!policy) {
+      res.status(401).json({ error: 'Protection key not recognized.' });
+      return;
+    }
+
+    const recentCount = countAndTrackRecentRequests(policy.projectId);
+    const originHeader =
+      typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+    const evaluation = evaluatePayloadAgainstPolicy(
+      payload,
+      originHeader,
+      policy.rules,
+      recentCount,
+    );
+
+    recordServerGuardEvent({
+      ownerId: policy.ownerId,
+      projectId: policy.projectId,
+      source: 'live_guard_api',
+      decision: evaluation.decision,
+      ruleTriggered: evaluation.ruleTriggered,
+      payloadPreview: createPreviewText(payload),
+      estimatedTokens: evaluation.estimatedTokens,
+    });
+
+    if (evaluation.decision === 'blocked') {
+      res.status(403).json({
+        allowed: false,
+        decision: evaluation.decision,
+        ruleTriggered: evaluation.ruleTriggered,
+        reasons: evaluation.reasons,
+      });
+      return;
+    }
+
+    res.json({
+      allowed: true,
+      decision: evaluation.decision,
+      ruleTriggered: evaluation.ruleTriggered,
+      sanitizedText: evaluation.sanitizedText,
+      reasons: evaluation.reasons,
+      estimatedTokens: evaluation.estimatedTokens,
+    });
+  });
+
+  // =========================================================================
+  // PRESERVED HACKERA GITHUB OAUTH WORKFLOWS (Unified with Credential Manager)
+  // =========================================================================
 
   // 1. Initiate GitHub OAuth with least-privilege scope selection
   app.get('/api/auth/url', requireFirebaseAuth, apiLimiter, (req: AuthenticatedRequest, res) => {
-    const clientId = process.env['GITHUB_CLIENT_ID'];
+    const clientId = process.env['GITHUB_CLIENT_ID']?.trim();
     if (!clientId) {
       res.status(400).json({
         error: 'GITHUB_CLIENT_ID is not configured in Settings > Secrets.',
@@ -92,7 +282,7 @@ export function createApp() {
     const scopeMode = req.query['scopeMode'] === 'full' ? 'full' : 'public';
     const scope = scopeMode === 'full' ? 'read:user repo' : 'read:user public_repo';
 
-    const { state, nonce } = createOAuthState(scope);
+    const { state, nonce } = createOAuthState(scope, req.user!.uid);
     res.cookie(STATE_COOKIE_NAME, nonce, {
       ...STATE_COOKIE_BASE,
       maxAge: 10 * 60 * 1000,
@@ -121,6 +311,9 @@ export function createApp() {
 
     const stateCheck = consumeOAuthState(state, stateNonce);
     if (error || !code || !stateCheck.valid) {
+      if (stateCheck.uid && error) {
+        await markGithubConnectionFailed(stateCheck.uid, error).catch(() => undefined);
+      }
       res.status(400).type('html').send(renderOAuthCallbackHtml(false, error || 'Invalid OAuth state'));
       return;
     }
@@ -154,14 +347,24 @@ export function createApp() {
       }
 
       const ghUser = await fetchGitHubUser(tokenData.access_token);
+      const grantedScope = tokenData.scope || stateCheck.scope || 'read:user';
       const sessionId = crypto.randomBytes(32).toString('hex');
       saveSessionToken(
         sessionId,
         tokenData.access_token,
         ghUser.login,
         ghUser.avatar_url,
-        tokenData.scope || stateCheck.scope || 'read:user',
+        grantedScope,
       );
+
+      if (stateCheck.uid) {
+        await completeGithubAppAuthorization({
+          uid: stateCheck.uid,
+          provider: 'github_oauth',
+          accessToken: tokenData.access_token,
+          scope: grantedScope,
+        }).catch(() => undefined);
+      }
 
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_COOKIE_OPTIONS,
@@ -170,25 +373,36 @@ export function createApp() {
       res.type('html').send(renderOAuthCallbackHtml(true));
     } catch (err) {
       console.error('OAuth callback error:', err);
+      if (stateCheck.uid) {
+        await markGithubConnectionFailed(
+          stateCheck.uid,
+          err instanceof Error ? err.message : 'GitHub token exchange failed',
+        ).catch(() => undefined);
+      }
       res.status(500).type('html').send(renderOAuthCallbackHtml(false, 'GitHub token exchange failed'));
     }
   });
 
   // 3. GitHub OAuth connection status
-  app.get('/api/auth/status', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/auth/status', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     const session = getSessionInfo(sid);
+    const unified = await getSanitizedIntegrationStatus(req.user!.uid, session);
+    const isConnected =
+      Boolean(session) ||
+      unified.state === 'connected' ||
+      unified.state === 'permission_limited';
     res.json({
-      connected: Boolean(session),
-      githubLogin: session?.githubLogin || null,
-      githubAvatarUrl: session?.githubAvatarUrl || null,
-      scope: session?.scope || null,
+      connected: isConnected,
+      githubLogin: session?.githubLogin || unified.accountLogin || null,
+      githubAvatarUrl: session?.githubAvatarUrl || unified.avatarUrl || null,
+      scope: session?.scope || unified.scopes || null,
       oauthConfigured: Boolean(process.env['GITHUB_CLIENT_ID'] && process.env['GITHUB_CLIENT_SECRET']),
     });
   });
 
   // 4. GitHub OAuth disconnect with strict Origin CSRF check
-  app.post('/api/auth/logout', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/logout', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {
       recordServerAudit(req.user!.uid, 'github.oauth.logout', 'session', 'denied', 'Invalid origin header');
       res.status(403).json({ error: 'Forbidden origin' });
@@ -197,21 +411,21 @@ export function createApp() {
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     deleteSessionToken(sid);
     res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+    await disconnectGithubIntegration(req.user!.uid).catch(() => undefined);
     recordServerAudit(req.user!.uid, 'github.oauth.logout', 'session', 'success', 'Disconnected GitHub session');
     res.json({ ok: true });
   });
 
   // 5. List authenticated user's GitHub repositories
   app.get('/api/github/repos', requireFirebaseAuth, apiLimiter, async (req: AuthenticatedRequest, res) => {
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const session = getSessionInfo(sid);
-    if (!session) {
+    const token = await resolveGithubAccessToken(req);
+    if (!token) {
       res.status(401).json({ error: 'GitHub account not connected.' });
       return;
     }
 
     try {
-      const repos = await fetchUserRepositories(session.accessToken);
+      const repos = await fetchUserRepositories(token);
       res.json({ repos });
     } catch (err) {
       res.status(502).json({
@@ -225,10 +439,9 @@ export function createApp() {
     try {
       const rawRepo = typeof req.body?.repo === 'string' ? req.body.repo : '';
       const { owner, repo } = parseGitHubRepoInput(rawRepo);
-      const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-      const session = getSessionInfo(sid);
+      const token = await resolveGithubAccessToken(req);
 
-      const info = await fetchRepoInfo(owner, repo, session?.accessToken);
+      const info = await fetchRepoInfo(owner, repo, token ?? undefined);
       recordServerAudit(req.user!.uid, 'github.inspect', info.full_name, 'success', 'Fetched repository metadata');
       res.json({ repo: info });
     } catch (err) {
@@ -238,7 +451,879 @@ export function createApp() {
     }
   });
 
-  // 7. Execute real static, secret, permission, dependency, and optional AI scan
+  // =========================================================================
+  // UNIFIED GITHUB APP & OAUTH INTEGRATIONS ENDPOINTS (NEXORA -> HACKERA)
+  // =========================================================================
+
+  app.get(
+    '/api/integrations/github/status',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const session = getSessionInfo(sid);
+        const integration = await getSanitizedIntegrationStatus(req.user!.uid, session);
+        res.json({
+          integration,
+          capabilities: buildCapabilities(),
+        });
+      } catch (err) {
+        console.error('Failed to read GitHub integration status:', err);
+        res.status(500).json({ error: 'Failed to load GitHub integration status.' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/integrations/github/connect/start',
+    requireFirebaseAuth,
+    apiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const ghConfig = getGithubAppConfig();
+      const scopeMode = req.body?.scopeMode === 'public' ? 'public' : 'full';
+      const useGithubApp = Boolean(ghConfig.appConfigured);
+
+      if (!ghConfig.configured || !ghConfig.clientId) {
+        res.status(400).json({
+          error:
+            'GitHub integration credentials are not configured on this server yet (GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET or GITHUB_APP_CLIENT_ID/GITHUB_APP_CLIENT_SECRET). Public GitHub URLs can still be scanned and previewed in Action Center without connecting an account.',
+          capabilities: buildCapabilities(),
+        });
+        return;
+      }
+
+      try {
+        await markGithubConnecting(req.user!.uid);
+        const state = signOAuthState(req.user!.uid, {
+          scopeMode,
+          provider: useGithubApp ? 'github_app' : 'github_oauth',
+        });
+        const callbackUrl = `${getAppUrl()}/api/integrations/github/callback`;
+        const params = new URLSearchParams({
+          client_id: ghConfig.clientId,
+          redirect_uri: callbackUrl,
+          state,
+        });
+        if (!useGithubApp) {
+          params.set(
+            'scope',
+            scopeMode === 'full' ? 'read:user repo' : 'read:user public_repo',
+          );
+        }
+
+        const authorizeUrl = `${GITHUB_AUTHORIZE_URL}?${params.toString()}`;
+        const installUrl = ghConfig.appSlug
+          ? `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new`
+          : null;
+
+        recordServerAudit(
+          req.user!.uid,
+          'github.integration.start',
+          useGithubApp ? 'github_app' : `github_oauth:${scopeMode}`,
+          'success',
+          'Initiated GitHub authorization flow',
+        );
+
+        res.json({
+          authorizeUrl,
+          installUrl,
+          callbackUrl,
+          provider: useGithubApp ? 'github_app' : 'github_oauth',
+        });
+      } catch (err) {
+        console.error('Failed to initiate GitHub integration:', err);
+        res.status(500).json({ error: 'Unable to initiate GitHub authorization.' });
+      }
+    },
+  );
+
+  app.get(
+    [
+      '/api/integrations/github/callback',
+      '/api/integrations/github/callback/',
+      '/api/github/callback',
+      '/api/github/callback/',
+    ],
+    async (req, res) => {
+      const code = typeof req.query['code'] === 'string' ? req.query['code'] : '';
+      const state = typeof req.query['state'] === 'string' ? req.query['state'] : '';
+      const oauthError =
+        typeof req.query['error_description'] === 'string'
+          ? req.query['error_description']
+          : typeof req.query['error'] === 'string'
+            ? req.query['error']
+            : '';
+
+      const verifiedState = state ? verifyOAuthState(state) : null;
+
+      if (oauthError) {
+        if (verifiedState) {
+          await markGithubConnectionFailed(verifiedState.uid, oauthError).catch(() => undefined);
+          recordServerAudit(
+            verifiedState.uid,
+            'github.integration.callback',
+            'oauth',
+            'denied',
+            oauthError,
+          );
+        }
+        res
+          .status(400)
+          .type('html')
+          .send(
+            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>GitHub authorization was not completed</h2><p>${escapeHtml(oauthError)}</p><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: oauthError })},window.location.origin);}</script></body></html>`,
+          );
+        return;
+      }
+
+      if (!code || !state || !verifiedState) {
+        const msg = 'Missing, expired, or invalid GitHub authorization state.';
+        res
+          .status(400)
+          .type('html')
+          .send(
+            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>Authorization expired or invalid</h2><p>${escapeHtml(msg)}</p><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg })},window.location.origin);}</script></body></html>`,
+          );
+        return;
+      }
+
+      const ghConfig = getGithubAppConfig();
+      if (!ghConfig.configured || !ghConfig.clientId || !ghConfig.clientSecret) {
+        const msg = 'GitHub integration is not configured on this server.';
+        await markGithubConnectionFailed(verifiedState.uid, msg).catch(() => undefined);
+        res
+          .status(500)
+          .type('html')
+          .send(`<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;"><h2>${escapeHtml(msg)}</h2></body></html>`);
+        return;
+      }
+
+      try {
+        const tokenRes = await fetch(GITHUB_TOKEN_URL, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            client_id: ghConfig.clientId,
+            client_secret: ghConfig.clientSecret,
+            code,
+            redirect_uri: `${getAppUrl()}/api/integrations/github/callback`,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+
+        const tokenJson = (await tokenRes.json()) as {
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+          refresh_token_expires_in?: number;
+          scope?: string;
+          error?: string;
+          error_description?: string;
+        };
+
+        if (!tokenRes.ok || !tokenJson.access_token) {
+          const msg =
+            tokenJson.error_description ||
+            tokenJson.error ||
+            'GitHub rejected the authorization code.';
+          await markGithubConnectionFailed(verifiedState.uid, msg).catch(() => undefined);
+          res
+            .status(400)
+            .type('html')
+            .send(
+              `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>GitHub connection failed</h2><p>${escapeHtml(msg)}</p><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg })},window.location.origin);}</script></body></html>`,
+            );
+          return;
+        }
+
+        const authResult = await completeGithubAppAuthorization({
+          uid: verifiedState.uid,
+          provider:
+            verifiedState.provider === 'github_app'
+              ? 'github_app'
+              : verifiedState.provider === 'github_oauth' || verifiedState.provider === 'oauth'
+                ? 'github_oauth'
+                : ghConfig.appConfigured
+                  ? 'github_app'
+                  : 'github_oauth',
+          accessToken: tokenJson.access_token,
+          refreshToken: tokenJson.refresh_token ?? null,
+          expiresIn: typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : null,
+          refreshTokenExpiresIn:
+            typeof tokenJson.refresh_token_expires_in === 'number'
+              ? tokenJson.refresh_token_expires_in
+              : null,
+          scope: tokenJson.scope ?? null,
+        });
+
+        // Also populate HACKERA cookie session so /api/github/* routes work seamlessly
+        const sessionId = crypto.randomBytes(32).toString('hex');
+        saveSessionToken(
+          sessionId,
+          tokenJson.access_token,
+          authResult.login,
+          authResult.avatarUrl || '',
+          authResult.scopeText,
+        );
+        res.cookie(SESSION_COOKIE_NAME, sessionId, {
+          ...BASE_COOKIE_OPTIONS,
+          maxAge: 7 * 24 * 60 * 60 * 1000,
+        });
+
+        recordServerAudit(
+          verifiedState.uid,
+          'github.integration.connected',
+          authResult.login,
+          'success',
+          `State: ${authResult.state}`,
+        );
+
+        res.type('html').send(`<!doctype html><html>
+  <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
+    <p>GitHub authorized for @${escapeHtml(authResult.login)}. Returning to HACKERA…</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: true, state: authResult.state, login: authResult.login })}, window.location.origin);
+        window.close();
+      } else {
+        window.location.href = '/';
+      }
+    </script>
+  </body></html>`);
+      } catch (err) {
+        console.error('GitHub App OAuth callback failed:', err);
+        const msg = 'Unable to complete GitHub authorization.';
+        await markGithubConnectionFailed(verifiedState.uid, msg).catch(() => undefined);
+        res
+          .status(500)
+          .type('html')
+          .send(
+            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>${escapeHtml(msg)}</h2><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg })},window.location.origin);}</script></body></html>`,
+          );
+      }
+    },
+  );
+
+  app.get(
+    '/api/integrations/github/repositories',
+    requireFirebaseAuth,
+    apiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const session = getSessionInfo(sid);
+        const result = await listAuthorizedRepositories(
+          req.user!.uid,
+          session?.accessToken ?? null,
+        );
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Unable to list authorized GitHub repositories.',
+        });
+      }
+    },
+  );
+
+  app.put(
+    '/api/integrations/github/repositories/selection',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const rawList = Array.isArray(req.body?.selectedRepos)
+        ? req.body.selectedRepos.filter((r: unknown): r is string => typeof r === 'string')
+        : [];
+      try {
+        const selectedRepos = await updateSelectedRepositories(req.user!.uid, rawList);
+        recordServerAudit(
+          req.user!.uid,
+          'github.repos.selection',
+          `${selectedRepos.length} repos`,
+          'success',
+          'Updated selected repositories',
+        );
+        res.json({ selectedRepos });
+      } catch {
+        res.status(500).json({ error: 'Failed to save repository selection.' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/integrations/github/disconnect',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        deleteSessionToken(sid);
+        res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+
+        const outcome = await disconnectGithubIntegration(req.user!.uid);
+        const integration = await getSanitizedIntegrationStatus(req.user!.uid, null);
+        recordServerAudit(
+          req.user!.uid,
+          'github.integration.disconnect',
+          outcome.accountLogin || 'github',
+          'success',
+          outcome.revokedUpstream ? 'Revoked upstream grant' : 'Disconnected local integration',
+        );
+        res.json({
+          disconnected: true,
+          revokedUpstream: outcome.revokedUpstream,
+          integration,
+        });
+      } catch {
+        res.status(500).json({ error: 'Failed to disconnect GitHub integration.' });
+      }
+    },
+  );
+
+  // =========================================================================
+  // NEXORA-MIGRATED SECURITY SCANNER ENDPOINTS (Website, GitHub, Snippet)
+  // =========================================================================
+
+  app.post('/api/scan/website', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
+    const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+    const projectName =
+      typeof req.body?.projectName === 'string' && req.body.projectName.trim()
+        ? req.body.projectName.trim().slice(0, 120)
+        : target;
+
+    if (!target) {
+      res.status(400).json({ error: 'Website URL is required.' });
+      return;
+    }
+
+    try {
+      const outcome = await runWebsiteCheck(target);
+      let aiSummary: string | null = null;
+      if (outcome.connectionVerified && outcome.findings.length > 0) {
+        const aiRes = await summarizeAssessmentPlainly(projectName, outcome.findings);
+        aiSummary = aiRes.summary;
+      }
+      recordServerAudit(
+        req.user!.uid,
+        'scan.website',
+        target,
+        outcome.connectionVerified ? 'success' : 'error',
+        outcome.summary,
+      );
+      res.json({
+        outcome: {
+          ...outcome,
+          summary: aiSummary || outcome.summary,
+        },
+        aiSummaryUsed: Boolean(aiSummary),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Website security check failed.',
+      });
+    }
+  });
+
+  app.post('/api/scan/github', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
+    const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+    const projectName =
+      typeof req.body?.projectName === 'string' && req.body.projectName.trim()
+        ? req.body.projectName.trim().slice(0, 120)
+        : target;
+
+    if (!target) {
+      res.status(400).json({ error: 'GitHub repository is required.' });
+      return;
+    }
+
+    try {
+      const token = await resolveGithubAccessToken(req);
+      const outcome = await runGithubCheck(target, token ?? undefined);
+      let aiSummary: string | null = null;
+      if (outcome.connectionVerified && outcome.findings.length > 0) {
+        const aiRes = await summarizeAssessmentPlainly(projectName, outcome.findings);
+        aiSummary = aiRes.summary;
+      }
+      recordServerAudit(
+        req.user!.uid,
+        'scan.github',
+        target,
+        outcome.connectionVerified ? 'success' : 'error',
+        outcome.summary,
+      );
+      res.json({
+        outcome: {
+          ...outcome,
+          summary: aiSummary || outcome.summary,
+        },
+        aiSummaryUsed: Boolean(aiSummary),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'GitHub security check failed.',
+      });
+    }
+  });
+
+  app.post('/api/scan/snippet', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    const projectName =
+      typeof req.body?.projectName === 'string' && req.body.projectName.trim()
+        ? req.body.projectName.trim().slice(0, 120)
+        : 'Code Snippet';
+
+    if (!content.trim()) {
+      res.status(400).json({ error: 'Paste code or package.json content to analyze.' });
+      return;
+    }
+    if (content.length > 200_000) {
+      res.status(400).json({ error: 'Snippet exceeds 200KB analysis limit.' });
+      return;
+    }
+
+    try {
+      const outcome = await runSnippetCheck(content, projectName);
+      let aiSummary: string | null = null;
+      if (outcome.connectionVerified && outcome.findings.length > 0) {
+        const aiRes = await summarizeAssessmentPlainly(projectName, outcome.findings);
+        aiSummary = aiRes.summary;
+      }
+      recordServerAudit(
+        req.user!.uid,
+        'scan.snippet',
+        projectName,
+        'success',
+        outcome.summary,
+      );
+      res.json({
+        outcome: {
+          ...outcome,
+          summary: aiSummary || outcome.summary,
+        },
+        aiSummaryUsed: Boolean(aiSummary),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Snippet check failed.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // AI SECURITY ADVISOR & AI ACTION GUIDE ("What to do & How to do it")
+  // =========================================================================
+
+  app.post(
+    '/api/findings/explain',
+    requireFirebaseAuth,
+    aiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const f = req.body?.finding as Record<string, unknown> | undefined;
+      if (!f || typeof f['title'] !== 'string' || typeof f['evidence'] !== 'string') {
+        res.status(400).json({ error: 'Valid finding details are required.' });
+        return;
+      }
+      const question =
+        typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 600) : undefined;
+
+      try {
+        const explanation = await explainFindingInPlainEnglish({
+          title: String(f['title']),
+          severity: String(f['severity'] || 'medium'),
+          category: String(f['category'] || 'headers'),
+          evidence: String(f['evidence']),
+          plainSummary: String(f['plainSummary'] || ''),
+          whyItMatters: String(f['whyItMatters'] || ''),
+          remediationGuide: String(f['remediationGuide'] || ''),
+          fixSnippet: typeof f['fixSnippet'] === 'string' ? f['fixSnippet'] : null,
+          question,
+        });
+        recordServerAudit(
+          req.user!.uid,
+          'ai.finding.explain',
+          String(f['title']).slice(0, 80),
+          'success',
+          explanation.aiAvailable ? 'Gemini guidance generated' : 'Deterministic fallback used',
+        );
+        res.json(explanation);
+      } catch {
+        res.status(500).json({ error: 'Failed to generate tailored guidance.' });
+      }
+    },
+  );
+
+  app.post('/api/ai/guide', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const rawOpen = Array.isArray(req.body?.openFindings) ? req.body.openFindings : [];
+      const openFindings = rawOpen
+        .filter((item: unknown) => item && typeof item === 'object')
+        .slice(0, 12)
+        .map((item: unknown) => {
+          const obj = item as Record<string, unknown>;
+          return {
+            title: String(obj['title'] || ''),
+            severity: String(obj['severity'] || 'medium'),
+            category: String(obj['category'] || 'headers'),
+            nextAction: String(obj['nextAction'] || ''),
+            projectName: typeof obj['projectName'] === 'string' ? obj['projectName'] : undefined,
+          };
+        });
+
+      const question =
+        typeof req.body?.question === 'string' && req.body.question.trim()
+          ? req.body.question.trim().slice(0, 600)
+          : undefined;
+
+      const guide = await generateWorkspaceActionGuide({
+        projectsCount: Number(req.body?.projectsCount) || 0,
+        githubConnected: Boolean(req.body?.githubConnected),
+        githubAccountLogin:
+          typeof req.body?.githubAccountLogin === 'string' ? req.body.githubAccountLogin : null,
+        canCreatePullRequests: Boolean(req.body?.canCreatePullRequests),
+        openFindings,
+        verifiedFixesCount: Number(req.body?.verifiedFixesCount) || 0,
+        guardEventsCount: Number(req.body?.guardEventsCount) || 0,
+        activeTab: typeof req.body?.activeTab === 'string' ? req.body.activeTab : 'overview',
+        question,
+      });
+
+      recordServerAudit(
+        req.user!.uid,
+        'ai.guide',
+        typeof req.body?.activeTab === 'string' ? req.body.activeTab : 'overview',
+        'success',
+        question ? 'Answered workspace how-to question' : 'Generated next-step guide',
+      );
+      res.json(guide);
+    } catch {
+      res.status(500).json({ error: 'Unable to generate AI guide right now.' });
+    }
+  });
+
+  // =========================================================================
+  // API & AI RUNTIME PROTECTION MANAGEMENT (Server-persisted guard keys/events)
+  // =========================================================================
+
+  app.post('/api/protect/sync', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    if (!projectId) {
+      res.status(400).json({ error: 'projectId is required.' });
+      return;
+    }
+    const rules = sanitizePolicyRules(req.body?.rules);
+    const saved = upsertServerGuardPolicy(req.user!.uid, projectId, rules);
+    res.json({
+      guardKeyPrefix: saved.guardKeyPrefix,
+      rules: saved.rules,
+      updatedAt: saved.updatedAt,
+    });
+  });
+
+  app.post('/api/protect/guard-key', requireFirebaseAuth, apiLimiter, (req: AuthenticatedRequest, res) => {
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    if (!projectId) {
+      res.status(400).json({ error: 'projectId is required.' });
+      return;
+    }
+    const rules = req.body?.rules ? sanitizePolicyRules(req.body.rules) : undefined;
+    const issued = issueServerGuardKey(req.user!.uid, projectId, rules);
+    recordServerAudit(
+      req.user!.uid,
+      'protect.guard_key.issue',
+      projectId,
+      'success',
+      `Issued live guard key ${issued.guardKeyPrefix}`,
+    );
+    res.json({
+      guardKey: issued.guardKey,
+      guardKeyPrefix: issued.guardKeyPrefix,
+      note: 'Store this key securely in your backend environment. HACKERA only stores a SHA-256 hash.',
+    });
+  });
+
+  app.post('/api/protect/evaluate', requireFirebaseAuth, apiLimiter, (req: AuthenticatedRequest, res) => {
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const payload = typeof req.body?.payload === 'string' ? req.body.payload : '';
+    if (!projectId || !payload) {
+      res.status(400).json({ error: 'projectId and string payload are required.' });
+      return;
+    }
+
+    const existing = getServerGuardPolicy(req.user!.uid, projectId);
+    const rules = req.body?.rules ? sanitizePolicyRules(req.body.rules) : existing?.rules ?? sanitizePolicyRules({});
+    upsertServerGuardPolicy(req.user!.uid, projectId, rules);
+
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const recentCount = countAndTrackRecentRequests(projectId);
+    const evaluation = evaluatePayloadAgainstPolicy(payload, originHeader, rules, recentCount);
+
+    const event = recordServerGuardEvent({
+      ownerId: req.user!.uid,
+      projectId,
+      source: 'policy_sandbox_test',
+      decision: evaluation.decision,
+      ruleTriggered: evaluation.ruleTriggered,
+      payloadPreview: createPreviewText(payload),
+      estimatedTokens: evaluation.estimatedTokens,
+    });
+
+    res.json({ evaluation, event });
+  });
+
+  app.get('/api/protect/live-events/:projectId', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const projectId = String(req.params['projectId'] || '').trim();
+    const policy = projectId ? getServerGuardPolicy(req.user!.uid, projectId) : null;
+    const events = getLiveGuardEventsForProject(req.user!.uid, projectId || undefined);
+    res.json({
+      guardKeyPrefix: policy?.guardKeyPrefix ?? null,
+      events,
+    });
+  });
+
+  app.delete('/api/protect/project/:projectId', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const projectId = String(req.params['projectId'] || '').trim();
+    if (projectId) {
+      deleteServerGuardProject(req.user!.uid, projectId);
+    }
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // ACTION CENTER: REPOSITORY INSPECT, DIFF PREVIEWS & HUMAN-APPROVED PR
+  // =========================================================================
+
+  app.post(
+    '/api/action-center/inspect',
+    requireFirebaseAuth,
+    aiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const rawRepo =
+        typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
+      let parsed: { owner: string; repo: string; slug: string };
+      try {
+        parsed = parseRepoSlug(rawRepo);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid repository.',
+        });
+        return;
+      }
+
+      try {
+        const tokenInfo = await getValidGithubAccessToken(req.user!.uid);
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const cookieSession = getSessionInfo(sid);
+        const effectiveToken = tokenInfo.token ?? cookieSession?.accessToken ?? null;
+
+        const outcome = await runGithubCheck(parsed.slug, effectiveToken ?? undefined);
+        if (!outcome.connectionVerified) {
+          res.status(400).json({
+            error: outcome.errorDetail ?? `Unable to inspect ${parsed.slug}.`,
+          });
+          return;
+        }
+
+        const defaultBranch =
+          typeof outcome.connectionMeta['defaultBranch'] === 'string'
+            ? outcome.connectionMeta['defaultBranch']
+            : 'main';
+        const treePathsRaw = outcome.rawSnapshot['treePaths'];
+        const treePaths = Array.isArray(treePathsRaw)
+          ? treePathsRaw.filter((p): p is string => typeof p === 'string')
+          : [];
+
+        const proposedFixes = await planImportantRepoFixes({
+          token: effectiveToken,
+          slug: parsed.slug,
+          defaultBranch,
+          treePaths,
+          findings: outcome.findings,
+        });
+
+        let canCreatePullRequests = tokenInfo.canCreatePullRequests && Boolean(tokenInfo.token);
+        let integrationState = tokenInfo.state;
+        if (!canCreatePullRequests && cookieSession?.accessToken) {
+          const scopeSet = new Set(cookieSession.scope.split(/[\s,]+/).filter(Boolean));
+          if (scopeSet.has('repo') || scopeSet.has('public_repo')) {
+            canCreatePullRequests = true;
+            integrationState = 'connected';
+          }
+        }
+
+        recordServerAudit(
+          req.user!.uid,
+          'action_center.inspect',
+          parsed.slug,
+          'success',
+          `${outcome.findings.length} finding(s), ${proposedFixes.length} fix preview(s)`,
+        );
+
+        res.json({
+          repoFullName: parsed.slug,
+          defaultBranch,
+          outcome,
+          proposedFixes,
+          integrationState,
+          canCreatePullRequests,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Repository inspection failed.',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/action-center/approve-pr',
+    requireFirebaseAuth,
+    apiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const rawRepo =
+        typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
+      const humanApproved = req.body?.humanApproved === true;
+      const fixIds = Array.isArray(req.body?.fixIds)
+        ? req.body.fixIds.filter((id: unknown): id is string => typeof id === 'string')
+        : [];
+
+      let parsed: { owner: string; repo: string; slug: string };
+      try {
+        parsed = parseRepoSlug(rawRepo);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid repository.',
+        });
+        return;
+      }
+
+      if (!humanApproved) {
+        res.status(400).json({
+          error:
+            'Explicit human approval is required before HACKERA creates a branch or opens a Pull Request.',
+        });
+        return;
+      }
+
+      if (fixIds.length === 0) {
+        res.status(400).json({
+          error: 'Select at least one reviewed fix diff before approving.',
+        });
+        return;
+      }
+
+      const tokenInfo = await getValidGithubAccessToken(req.user!.uid);
+      const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+      const cookieSession = getSessionInfo(sid);
+      const effectiveToken = tokenInfo.token ?? cookieSession?.accessToken ?? null;
+
+      if (!effectiveToken) {
+        res.status(401).json({
+          error: 'Authorize GitHub in Integrations before creating a Pull Request.',
+        });
+        return;
+      }
+
+      const cookieCanWrite = Boolean(
+        cookieSession?.scope &&
+          cookieSession.scope
+            .split(/[\s,]+/)
+            .some((s) => s === 'repo' || s === 'public_repo'),
+      );
+
+      if (!tokenInfo.canCreatePullRequests && !cookieCanWrite) {
+        res.status(403).json({
+          error:
+            'Your current GitHub authorization is read-only. Grant write access (repo / public_repo or Contents + Pull requests) to open Pull Requests.',
+        });
+        return;
+      }
+
+      let baseBranch = 'main';
+      try {
+        const outcome = await runGithubCheck(parsed.slug, effectiveToken);
+        if (!outcome.connectionVerified) {
+          res.status(400).json({
+            error: outcome.errorDetail ?? `Unable to access ${parsed.slug}.`,
+          });
+          return;
+        }
+
+        baseBranch =
+          typeof outcome.connectionMeta['defaultBranch'] === 'string'
+            ? outcome.connectionMeta['defaultBranch']
+            : 'main';
+        const treePathsRaw = outcome.rawSnapshot['treePaths'];
+        const treePaths = Array.isArray(treePathsRaw)
+          ? treePathsRaw.filter((p): p is string => typeof p === 'string')
+          : [];
+
+        const plannedFixes = await planImportantRepoFixes({
+          token: effectiveToken,
+          slug: parsed.slug,
+          defaultBranch: baseBranch,
+          treePaths,
+          findings: outcome.findings,
+        });
+
+        const selectedIdSet = new Set(fixIds);
+        const chosenFixes = plannedFixes.filter((f) => selectedIdSet.has(f.id));
+        if (chosenFixes.length === 0) {
+          res.status(400).json({
+            error:
+              'None of the selected fixes remain applicable on the target branch. Re-inspect the repository and review updated diffs.',
+          });
+          return;
+        }
+
+        const result = await applyImportantRepoFixes({
+          token: effectiveToken,
+          slug: parsed.slug,
+          defaultBranch: baseBranch,
+          fixes: chosenFixes,
+        });
+
+        const summary = `User-approved Pull Request #${result.prNumber} opened on ${parsed.slug} with ${result.appliedFixes.length} fix${result.appliedFixes.length === 1 ? '' : 'es'} (never auto-merged).`;
+
+        recordServerAudit(
+          req.user!.uid,
+          'action_center.approve_pr',
+          `${parsed.slug}#${result.prNumber}`,
+          'success',
+          summary,
+        );
+
+        res.json({
+          repoFullName: parsed.slug,
+          baseBranch,
+          fixBranch: result.fixBranch,
+          prNumber: result.prNumber,
+          prUrl: result.prUrl,
+          appliedFixes: result.appliedFixes,
+          summary,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Failed to create Pull Request.';
+        recordServerAudit(
+          req.user!.uid,
+          'action_center.approve_pr',
+          parsed.slug,
+          'error',
+          msg,
+        );
+        res.status(400).json({ error: msg });
+      }
+    },
+  );
+
+  // =========================================================================
+  // PRESERVED LEGACY HACKERA SCANNER / PATCH / PR ROUTES
+  // =========================================================================
+
+  // 7. Execute static, secret, permission, dependency, and optional AI scan
   app.post('/api/scan/execute', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const sourceType = req.body?.sourceType === 'github' ? 'github' : 'workspace';
@@ -254,10 +1339,9 @@ export function createApp() {
         const branch = validateBranchName(
           typeof req.body?.branch === 'string' && req.body.branch.trim() ? req.body.branch : 'main',
         );
-        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-        const session = getSessionInfo(sid);
+        const token = await resolveGithubAccessToken(req);
 
-        files = await fetchRepositoryFiles(owner, repo, branch, session?.accessToken);
+        files = await fetchRepositoryFiles(owner, repo, branch, token ?? undefined);
         targetLabel = `${owner}/${repo}@${branch}`;
       } else {
         const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
@@ -373,7 +1457,7 @@ export function createApp() {
   // 8. Generate AI vulnerability explanation & patch suggestion
   app.post('/api/ai/explain-patch', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
     try {
-      const finding = req.body?.finding as DetectedFinding | undefined;
+      const finding = req.body?.finding as LegacyDetectedFinding | undefined;
       if (!finding || typeof finding.filePath !== 'string' || typeof finding.ruleId !== 'string') {
         res.status(400).json({ error: 'Valid finding object is required.' });
         return;
@@ -385,9 +1469,8 @@ export function createApp() {
         const branch = validateBranchName(
           typeof req.body?.branch === 'string' && req.body.branch ? req.body.branch : 'main',
         );
-        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-        const session = getSessionInfo(sid);
-        const fetched = await fetchSingleRepoFile(owner, repo, finding.filePath, branch, session?.accessToken);
+        const token = await resolveGithubAccessToken(req);
+        const fetched = await fetchSingleRepoFile(owner, repo, finding.filePath, branch, token ?? undefined);
         fileContent = fetched.content;
       }
 
@@ -412,7 +1495,7 @@ export function createApp() {
     }
   });
 
-  // 9. Run deterministic fix verification & regression checks (+ AI summary)
+  // 9. Deterministic fix verification & regression checks
   app.post('/api/verify-patch', requireFirebaseAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const filePath = validateRepoFilePath(String(req.body?.filePath || ''));
@@ -462,7 +1545,7 @@ export function createApp() {
     }
   });
 
-  // 10. Create GitHub Pull Request — requires explicit human approval & verified patch
+  // 10. Direct GitHub Pull Request — requires explicit human approval
   app.post('/api/github/pull-request', requireFirebaseAuth, apiLimiter, async (req: AuthenticatedRequest, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {
       recordServerAudit(req.user!.uid, 'github.pr.create', 'origin', 'denied', 'Origin mismatch');
@@ -476,9 +1559,8 @@ export function createApp() {
       return;
     }
 
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const session = getSessionInfo(sid);
-    if (!session) {
+    const token = await resolveGithubAccessToken(req);
+    if (!token) {
       res.status(401).json({ error: 'Connect your GitHub account via OAuth before creating a Pull Request.' });
       return;
     }
@@ -500,7 +1582,7 @@ export function createApp() {
       const newBranchName = validateBranchName(`hackera/fix-${suffix}`);
 
       const pr = await createGitHubPullRequest({
-        token: session.accessToken,
+        token,
         owner,
         repo,
         baseBranch,

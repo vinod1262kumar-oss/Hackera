@@ -41,173 +41,193 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll([
-          'uid', 'displayName', 'email', 'githubConnected',
-          'autoScanOnConnect', 'requireHumanApprovalForPr', 'strictDeploymentGate',
-          'createdAt', 'updatedAt'
+          'uid', 'email', 'emailDigestEnabled', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'uid', 'displayName', 'email', 'photoUrl', 'githubConnected', 'githubLogin',
-          'autoScanOnConnect', 'requireHumanApprovalForPr', 'strictDeploymentGate',
+          'uid', 'email', 'displayName', 'photoUrl', 'organization',
+          'roleTitle', 'preferredStack', 'emailDigestEnabled',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
         && data.uid == request.auth.uid
-        && isBoundedString(data.displayName, 1, 120)
         && isBoundedString(data.email, 3, 160)
+        && (!('displayName' in data) || isBoundedString(data.displayName, 0, 80))
         && (!('photoUrl' in data) || isBoundedString(data.photoUrl, 0, 500))
-        && data.githubConnected is bool
-        && (!('githubLogin' in data) || isBoundedString(data.githubLogin, 0, 80))
-        && data.autoScanOnConnect is bool
-        && data.requireHumanApprovalForPr is bool
-        && data.strictDeploymentGate is bool
+        && (!('organization' in data) || isBoundedString(data.organization, 0, 120))
+        && (!('roleTitle' in data) || isBoundedString(data.roleTitle, 0, 80))
+        && (!('preferredStack' in data) || isBoundedString(data.preferredStack, 0, 160))
+        && data.emailDigestEnabled is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidProject(data) {
       return data.keys().hasAll([
-          'ownerId', 'name', 'repoFullName', 'sourceType', 'defaultBranch',
-          'language', 'visibility', 'openCriticalCount', 'openHighCount',
-          'openMediumCount', 'openLowCount', 'deploymentSafe', 'createdAt', 'updatedAt'
+          'ownerId', 'name', 'assetType', 'target', 'connectionVerified',
+          'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'name', 'repoFullName', 'sourceType', 'defaultBranch',
-          'language', 'visibility', 'lastScanId', 'openCriticalCount', 'openHighCount',
-          'openMediumCount', 'openLowCount', 'deploymentSafe', 'createdAt', 'updatedAt'
+          'ownerId', 'name', 'assetType', 'target', 'description',
+          'connectionVerified', 'connectionMetaJson', 'lastCheckedAt',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
-        && isBoundedString(data.name, 1, 120)
-        && isBoundedString(data.repoFullName, 1, 200)
-        && data.sourceType in ['github', 'workspace']
-        && isBoundedString(data.defaultBranch, 1, 80)
-        && isBoundedString(data.language, 1, 60)
-        && data.visibility in ['public', 'private', 'local']
-        && (!('lastScanId' in data) || isValidId(data.lastScanId))
-        && data.openCriticalCount is int && data.openCriticalCount >= 0
-        && data.openHighCount is int && data.openHighCount >= 0
-        && data.openMediumCount is int && data.openMediumCount >= 0
-        && data.openLowCount is int && data.openLowCount >= 0
-        && data.deploymentSafe is bool
+        && isBoundedString(data.name, 1, 100)
+        && data.assetType in ['website', 'github', 'snippet']
+        && isBoundedString(data.target, 1, 400)
+        && (!('description' in data) || isBoundedString(data.description, 0, 400))
+        && data.connectionVerified is bool
+        && (!('connectionMetaJson' in data) || isBoundedString(data.connectionMetaJson, 0, 4000))
+        && (!('lastCheckedAt' in data) || data.lastCheckedAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidScan(data) {
+    function isValidAssessment(data) {
       return data.keys().hasAll([
-          'ownerId', 'projectId', 'projectName', 'branch', 'status',
-          'filesAnalyzed', 'linesAnalyzed', 'durationMs',
-          'criticalCount', 'highCount', 'mediumCount', 'lowCount',
-          'secretCount', 'dependencyVulnCount', 'deploymentGatePassed',
-          'summary', 'aiAnalysisIncluded', 'createdAt'
+          'ownerId', 'projectId', 'triggerType', 'status', 'summary',
+          'checksRun', 'findingsCount', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'projectId', 'projectName', 'branch', 'status',
-          'filesAnalyzed', 'linesAnalyzed', 'durationMs',
-          'criticalCount', 'highCount', 'mediumCount', 'lowCount',
-          'secretCount', 'dependencyVulnCount', 'deploymentGatePassed',
-          'summary', 'aiAnalysisIncluded', 'createdAt'
+          'ownerId', 'projectId', 'triggerType', 'status', 'summary',
+          'checksRun', 'findingsCount', 'errorDetail', 'rawSnapshotJson',
+          'createdAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidId(data.projectId)
-        && isBoundedString(data.projectName, 1, 120)
-        && isBoundedString(data.branch, 1, 80)
+        && data.triggerType in ['initial_check', 'manual_recheck', 'fix_verification', 'action_center_inspect']
         && data.status in ['completed', 'failed']
-        && data.filesAnalyzed is int && data.filesAnalyzed >= 0
-        && data.linesAnalyzed is int && data.linesAnalyzed >= 0
-        && data.durationMs is int && data.durationMs >= 0
-        && data.criticalCount is int && data.criticalCount >= 0
-        && data.highCount is int && data.highCount >= 0
-        && data.mediumCount is int && data.mediumCount >= 0
-        && data.lowCount is int && data.lowCount >= 0
-        && data.secretCount is int && data.secretCount >= 0
-        && data.dependencyVulnCount is int && data.dependencyVulnCount >= 0
-        && data.deploymentGatePassed is bool
         && isBoundedString(data.summary, 1, 2000)
-        && data.aiAnalysisIncluded is bool
+        && data.checksRun is int && data.checksRun >= 0
+        && data.findingsCount is int && data.findingsCount >= 0
+        && (!('errorDetail' in data) || isBoundedString(data.errorDetail, 0, 1000))
+        && (!('rawSnapshotJson' in data) || isBoundedString(data.rawSnapshotJson, 0, 16000))
         && data.createdAt is timestamp;
     }
 
     function isValidFinding(data) {
       return data.keys().hasAll([
-          'ownerId', 'projectId', 'scanId', 'category', 'severity',
-          'title', 'ruleId', 'cwe', 'filePath', 'lineNumber', 'snippet',
-          'description', 'remediation', 'status', 'createdAt', 'updatedAt'
+          'ownerId', 'projectId', 'assessmentId', 'ruleKey', 'title',
+          'severity', 'category', 'status', 'priorityOrder', 'evidence',
+          'plainSummary', 'whyItMatters', 'nextAction', 'remediationGuide',
+          'aiEnhanced', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'projectId', 'scanId', 'category', 'severity',
-          'title', 'ruleId', 'cwe', 'filePath', 'lineNumber', 'snippet',
-          'description', 'remediation', 'status', 'aiExplanation', 'suggestedPatch',
-          'patchedCode', 'verificationStatus', 'verificationNotes', 'createdAt', 'updatedAt'
+          'ownerId', 'projectId', 'assessmentId', 'ruleKey', 'title',
+          'severity', 'category', 'status', 'priorityOrder', 'evidence',
+          'plainSummary', 'whyItMatters', 'nextAction', 'remediationGuide',
+          'fixSnippet', 'aiEnhanced', 'verifiedAt', 'verificationNote',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidId(data.projectId)
-        && isValidId(data.scanId)
-        && data.category in ['vulnerability', 'secret', 'permission', 'dependency', 'code_quality']
+        && isValidId(data.assessmentId)
+        && isBoundedString(data.ruleKey, 1, 260)
+        && isBoundedString(data.title, 1, 260)
         && data.severity in ['critical', 'high', 'medium', 'low']
-        && isBoundedString(data.title, 1, 200)
-        && isBoundedString(data.ruleId, 1, 80)
-        && isBoundedString(data.cwe, 1, 40)
-        && isBoundedString(data.filePath, 1, 300)
-        && data.lineNumber is int && data.lineNumber >= 0
-        && isBoundedString(data.snippet, 0, 1000)
-        && isBoundedString(data.description, 1, 2000)
-        && isBoundedString(data.remediation, 1, 2000)
-        && data.status in ['open', 'patch_ready', 'approved', 'pr_opened', 'resolved', 'dismissed']
-        && (!('aiExplanation' in data) || isBoundedString(data.aiExplanation, 0, 4000))
-        && (!('suggestedPatch' in data) || isBoundedString(data.suggestedPatch, 0, 8000))
-        && (!('patchedCode' in data) || isBoundedString(data.patchedCode, 0, 12000))
-        && (!('verificationStatus' in data) || data.verificationStatus in ['unverified', 'passed', 'failed'])
-        && (!('verificationNotes' in data) || isBoundedString(data.verificationNotes, 0, 2000))
+        && isBoundedString(data.category, 1, 80)
+        && data.status in ['open', 'in_progress', 'verified_resolved', 'accepted_risk']
+        && data.priorityOrder is int && data.priorityOrder >= 0
+        && isBoundedString(data.evidence, 1, 4000)
+        && isBoundedString(data.plainSummary, 1, 4000)
+        && isBoundedString(data.whyItMatters, 1, 4000)
+        && isBoundedString(data.nextAction, 1, 2000)
+        && isBoundedString(data.remediationGuide, 1, 6000)
+        && (!('fixSnippet' in data) || isBoundedString(data.fixSnippet, 0, 8000))
+        && data.aiEnhanced is bool
+        && (!('verifiedAt' in data) || data.verifiedAt is timestamp)
+        && (!('verificationNote' in data) || isBoundedString(data.verificationNote, 0, 2000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidPullRequestRecord(data) {
+    function isValidProtectionPolicy(data) {
       return data.keys().hasAll([
-          'ownerId', 'projectId', 'findingId', 'repoFullName', 'branchName',
-          'baseBranch', 'title', 'body', 'prNumber', 'prUrl',
-          'humanApprovedBy', 'verificationPassed', 'status', 'createdAt', 'updatedAt'
+          'ownerId', 'projectId', 'blockPromptInjection', 'redactPii',
+          'blockSecretLeakage', 'maxPayloadChars', 'rateLimitPerMin',
+          'monthlyAiBudgetUsd', 'allowedOrigins', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'projectId', 'findingId', 'repoFullName', 'branchName',
-          'baseBranch', 'title', 'body', 'prNumber', 'prUrl',
-          'humanApprovedBy', 'verificationPassed', 'status', 'createdAt', 'updatedAt'
+          'ownerId', 'projectId', 'blockPromptInjection', 'redactPii',
+          'blockSecretLeakage', 'maxPayloadChars', 'rateLimitPerMin',
+          'monthlyAiBudgetUsd', 'allowedOrigins', 'guardKeyPrefix',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidId(data.projectId)
-        && isValidId(data.findingId)
-        && isBoundedString(data.repoFullName, 1, 200)
-        && isBoundedString(data.branchName, 1, 120)
-        && isBoundedString(data.baseBranch, 1, 80)
-        && isBoundedString(data.title, 1, 200)
-        && isBoundedString(data.body, 1, 4000)
-        && data.prNumber is int && data.prNumber >= 0
-        && isBoundedString(data.prUrl, 1, 500)
-        && isBoundedString(data.humanApprovedBy, 1, 120)
-        && data.verificationPassed is bool
-        && data.status in ['open', 'merged', 'closed', 'draft']
+        && data.blockPromptInjection is bool
+        && data.redactPii is bool
+        && data.blockSecretLeakage is bool
+        && data.maxPayloadChars is int && data.maxPayloadChars >= 256 && data.maxPayloadChars <= 100000
+        && data.rateLimitPerMin is int && data.rateLimitPerMin >= 1 && data.rateLimitPerMin <= 10000
+        && data.monthlyAiBudgetUsd is int && data.monthlyAiBudgetUsd >= 1 && data.monthlyAiBudgetUsd <= 100000
+        && isBoundedString(data.allowedOrigins, 0, 500)
+        && (!('guardKeyPrefix' in data) || isBoundedString(data.guardKeyPrefix, 0, 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidAuditLog(data) {
+    function isValidProtectionEvent(data) {
       return data.keys().hasAll([
-          'ownerId', 'action', 'targetType', 'targetId', 'details', 'outcome', 'createdAt'
+          'ownerId', 'projectId', 'source', 'decision',
+          'payloadPreview', 'estimatedTokens', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'action', 'targetType', 'targetId', 'details', 'outcome', 'createdAt'
+          'ownerId', 'projectId', 'source', 'decision',
+          'ruleTriggered', 'payloadPreview', 'estimatedTokens', 'createdAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.source in ['live_guard_api', 'policy_sandbox_test']
+        && data.decision in ['allowed', 'blocked', 'redacted']
+        && (!('ruleTriggered' in data) || isBoundedString(data.ruleTriggered, 0, 120))
+        && isBoundedString(data.payloadPreview, 0, 300)
+        && data.estimatedTokens is int && data.estimatedTokens >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGithubFixRun(data) {
+      return data.keys().hasAll([
+          'ownerId', 'repoFullName', 'baseBranch', 'fixBranch',
+          'status', 'fixesAppliedCount', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'repoFullName', 'baseBranch', 'fixBranch',
+          'prNumber', 'prUrl', 'status', 'fixesAppliedCount',
+          'appliedFixesJson', 'summary', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && isBoundedString(data.repoFullName, 1, 200)
+        && isBoundedString(data.baseBranch, 1, 120)
+        && isBoundedString(data.fixBranch, 1, 160)
+        && (!('prNumber' in data) || (data.prNumber is int && data.prNumber >= 0))
+        && (!('prUrl' in data) || isBoundedString(data.prUrl, 0, 500))
+        && data.status in ['completed', 'failed']
+        && data.fixesAppliedCount is int && data.fixesAppliedCount >= 0
+        && (!('appliedFixesJson' in data) || isBoundedString(data.appliedFixesJson, 0, 12000))
+        && isBoundedString(data.summary, 1, 2000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'action', 'detail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'action', 'detail', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && (!('projectId' in data) || isValidId(data.projectId))
         && isBoundedString(data.action, 1, 100)
-        && data.targetType in ['auth', 'project', 'scan', 'finding', 'patch', 'pr', 'settings']
-        && isBoundedString(data.targetId, 1, 128)
-        && isBoundedString(data.details, 1, 1000)
-        && data.outcome in ['success', 'denied', 'error']
+        && isBoundedString(data.detail, 1, 1200)
         && data.createdAt is timestamp;
     }
 
@@ -226,8 +246,8 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'photoUrl', 'githubConnected', 'githubLogin',
-          'autoScanOnConnect', 'requireHumanApprovalForPr', 'strictDeploymentGate', 'updatedAt'
+          'displayName', 'photoUrl', 'organization', 'roleTitle',
+          'preferredStack', 'emailDigestEnabled', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -245,28 +265,23 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'lastScanId', 'openCriticalCount', 'openHighCount', 'openMediumCount',
-            'openLowCount', 'deploymentSafe', 'updatedAt'
-          ])
-          || incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'defaultBranch', 'visibility', 'updatedAt'
-          ])
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'connectionVerified', 'connectionMetaJson', 'lastCheckedAt',
+          'name', 'description', 'updatedAt'
+        ]);
       allow delete: if isVerified() && isValidId(projectId) && existing().ownerId == request.auth.uid;
     }
 
-    match /scans/{scanId} {
-      allow get: if isValidId(scanId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    match /assessments/{assessmentId} {
+      allow get: if isValidId(assessmentId) && isSignedIn() && existing().ownerId == request.auth.uid;
       allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow create: if isVerified() && isValidId(scanId)
-        && isValidScan(incoming())
+      allow create: if isVerified() && isValidId(assessmentId)
+        && isValidAssessment(incoming())
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
         && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid;
       allow update: if false;
-      allow delete: if false;
+      allow delete: if isVerified() && isValidId(assessmentId) && existing().ownerId == request.auth.uid;
     }
 
     match /findings/{findingId} {
@@ -278,63 +293,87 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
         && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid
-        && exists(/databases/$(database)/documents/scans/$(incoming().scanId))
-        && get(/databases/$(database)/documents/scans/$(incoming().scanId)).data.ownerId == request.auth.uid;
+        && exists(/databases/$(database)/documents/assessments/$(incoming().assessmentId))
+        && get(/databases/$(database)/documents/assessments/$(incoming().assessmentId)).data.ownerId == request.auth.uid;
       allow update: if isVerified() && isValidId(findingId)
         && isValidFinding(incoming())
         && existing().ownerId == request.auth.uid
-        && !(existing().status in ['resolved', 'dismissed'])
         && incoming().ownerId == existing().ownerId
         && incoming().projectId == existing().projectId
-        && incoming().scanId == existing().scanId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && !(existing().status == 'accepted_risk' && incoming().status == 'verified_resolved')
         && (
-          // Action 1: Attach AI patch / explanation
+          // Status update or verification transition
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'aiExplanation', 'suggestedPatch', 'patchedCode', 'status', 'updatedAt'
+            'status', 'verifiedAt', 'verificationNote', 'updatedAt'
           ])
-          // Action 2: Attach verification result
+          // Re-check evidence update
           || incoming().diff(existing()).affectedKeys().hasOnly([
-            'verificationStatus', 'verificationNotes', 'status', 'updatedAt'
+            'assessmentId', 'severity', 'priorityOrder', 'evidence',
+            'status', 'verifiedAt', 'verificationNote', 'updatedAt'
           ])
-          // Action 3: Human approval / PR / status transition
+          // AI plain-English explanation enhancement
           || incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'updatedAt'
+            'plainSummary', 'whyItMatters', 'remediationGuide',
+            'fixSnippet', 'aiEnhanced', 'updatedAt'
           ])
         );
-      allow delete: if false;
+      allow delete: if isVerified() && isValidId(findingId) && existing().ownerId == request.auth.uid;
     }
 
-    match /pullRequests/{prId} {
-      allow get: if isValidId(prId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    match /protectionPolicies/{policyId} {
+      allow get: if isValidId(policyId) && isSignedIn() && existing().ownerId == request.auth.uid;
       allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow create: if isVerified() && isValidId(prId)
-        && isValidPullRequestRecord(incoming())
+      allow create: if isVerified() && isValidId(policyId)
+        && isValidProtectionPolicy(incoming())
+        && incoming().projectId == policyId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
-        && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid
-        && exists(/databases/$(database)/documents/findings/$(incoming().findingId))
-        && get(/databases/$(database)/documents/findings/$(incoming().findingId)).data.ownerId == request.auth.uid;
-      allow update: if isVerified() && isValidId(prId)
-        && isValidPullRequestRecord(incoming())
+        && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid;
+      allow update: if isVerified() && isValidId(policyId)
+        && isValidProtectionPolicy(incoming())
         && existing().ownerId == request.auth.uid
-        && !(existing().status in ['merged', 'closed'])
         && incoming().ownerId == existing().ownerId
         && incoming().projectId == existing().projectId
-        && incoming().findingId == existing().findingId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'blockPromptInjection', 'redactPii', 'blockSecretLeakage',
+          'maxPayloadChars', 'rateLimitPerMin', 'monthlyAiBudgetUsd',
+          'allowedOrigins', 'guardKeyPrefix', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(policyId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /protectionEvents/{eventId} {
+      allow get: if isValidId(eventId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(eventId)
+        && isValidProtectionEvent(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
+        && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(eventId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /githubFixRuns/{runId} {
+      allow get: if isValidId(runId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(runId)
+        && isValidGithubFixRun(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
       allow delete: if false;
     }
 
-    match /auditLogs/{logId} {
+    match /activityLogs/{logId} {
       allow get: if isValidId(logId) && isSignedIn() && existing().ownerId == request.auth.uid;
       allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
       allow create: if isVerified() && isValidId(logId)
-        && isValidAuditLog(incoming())
+        && isValidActivityItem(incoming())
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;

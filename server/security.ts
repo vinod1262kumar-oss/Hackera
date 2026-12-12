@@ -44,16 +44,49 @@ function getEncryptionKey(): Buffer {
   if (globalSec.__hackeraSessionEncKey) {
     return globalSec.__hackeraSessionEncKey;
   }
-  const envSecret = process.env['SESSION_ENCRYPTION_KEY'];
-  if (envSecret && envSecret.length >= 32) {
+
+  const envSecret =
+    process.env['TOKEN_ENCRYPTION_KEY']?.trim() ||
+    process.env['SESSION_ENCRYPTION_KEY']?.trim() ||
+    '';
+
+  if (/^[0-9a-f]{64}$/i.test(envSecret)) {
+    globalSec.__hackeraSessionEncKey = Buffer.from(envSecret, 'hex');
+    return globalSec.__hackeraSessionEncKey;
+  }
+
+  if (envSecret.length >= 16) {
     globalSec.__hackeraSessionEncKey = crypto
       .createHash('sha256')
       .update(envSecret, 'utf8')
       .digest();
-  } else {
-    globalSec.__hackeraSessionEncKey = crypto.randomBytes(32);
+    return globalSec.__hackeraSessionEncKey;
   }
-  return globalSec.__hackeraSessionEncKey;
+
+  if (process.env['NODE_ENV'] === 'test') {
+    globalSec.__hackeraSessionEncKey = crypto.randomBytes(32);
+    return globalSec.__hackeraSessionEncKey;
+  }
+
+  const dataDir = path.resolve(process.cwd(), '.hackera-data');
+  const keyFile = path.join(dataDir, '.master.key');
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        globalSec.__hackeraSessionEncKey = Buffer.from(hex, 'hex');
+        return globalSec.__hackeraSessionEncKey;
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(keyFile, generated.toString('hex'), { mode: 0o600 });
+    globalSec.__hackeraSessionEncKey = generated;
+    return generated;
+  } catch {
+    globalSec.__hackeraSessionEncKey = crypto.randomBytes(32);
+    return globalSec.__hackeraSessionEncKey;
+  }
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -78,6 +111,65 @@ export function decryptSecret(payload: string): string {
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+}
+
+export function signOAuthState(
+  uid: string,
+  extra?: { scopeMode?: 'public' | 'full'; provider?: 'oauth' | 'github_app' | 'github_oauth' },
+): string {
+  const payload = {
+    uid,
+    nonce: crypto.randomBytes(16).toString('hex'),
+    ts: Date.now(),
+    ...(extra?.scopeMode ? { scopeMode: extra.scopeMode } : {}),
+    ...(extra?.provider ? { provider: extra.provider } : {}),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getEncryptionKey())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyOAuthState(state: string): {
+  uid: string;
+  scopeMode?: 'public' | 'full';
+  provider?: 'oauth' | 'github_app' | 'github_oauth';
+} | null {
+  const parts = state.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getEncryptionKey())
+    .update(encoded)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+      uid?: string;
+      ts?: number;
+      scopeMode?: 'public' | 'full';
+      provider?: 'oauth' | 'github_app' | 'github_oauth';
+    };
+    if (typeof parsed.uid !== 'string' || !parsed.uid || typeof parsed.ts !== 'number') {
+      return null;
+    }
+    if (Date.now() - parsed.ts > 15 * 60 * 1000) {
+      return null;
+    }
+    return {
+      uid: parsed.uid,
+      scopeMode: parsed.scopeMode,
+      provider: parsed.provider,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function recordServerAudit(
@@ -165,9 +257,10 @@ export async function requireFirebaseAuth(
   } catch (err) {
     recordServerAudit('anonymous', 'auth.verify', req.path, 'denied', 'Token verification failed');
     res.status(401).json({
-      error: err instanceof Error && err.message.includes('expired')
-        ? 'Session expired. Please sign in again.'
-        : 'Unauthorized request.',
+      error:
+        err instanceof Error && err.message.includes('expired')
+          ? 'Session expired. Please sign in again.'
+          : 'Unauthorized request.',
     });
   }
 }
@@ -175,7 +268,6 @@ export async function requireFirebaseAuth(
 export function createRateLimiter(options: { windowMs: number; maxRequests: number; keyPrefix: string }) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
     const now = Date.now();
-    // Prune expired buckets cleanly
     if (rateBuckets.size > 5000) {
       for (const [k, b] of rateBuckets.entries()) {
         if (b.resetAt <= now) rateBuckets.delete(k);

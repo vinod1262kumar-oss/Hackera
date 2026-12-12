@@ -9,6 +9,7 @@ const MAX_SESSIONS = 5000;
 interface PendingStateEntry {
   nonceHash: string;
   scope: string;
+  uid?: string;
   expiresAt: number;
 }
 
@@ -52,7 +53,10 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function createOAuthState(scope: string): { state: string; nonce: string } {
+export function createOAuthState(
+  scope: string,
+  uid?: string,
+): { state: string; nonce: string } {
   const now = Date.now();
   for (const [key, entry] of pendingStates.entries()) {
     if (entry.expiresAt <= now) pendingStates.delete(key);
@@ -67,6 +71,7 @@ export function createOAuthState(scope: string): { state: string; nonce: string 
   pendingStates.set(state, {
     nonceHash: sha256Hex(nonce),
     scope,
+    uid,
     expiresAt: now + STATE_TTL_MS,
   });
   return { state, nonce };
@@ -75,7 +80,7 @@ export function createOAuthState(scope: string): { state: string; nonce: string 
 export function consumeOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined,
-): { valid: boolean; scope?: string } {
+): { valid: boolean; scope?: string; uid?: string } {
   if (!incomingState || !cookieNonce) return { valid: false };
   const entry = pendingStates.get(incomingState);
   if (!entry) return { valid: false };
@@ -87,7 +92,7 @@ export function consumeOAuthState(
   const valid =
     expectedBuf.length === actualBuf.length &&
     crypto.timingSafeEqual(expectedBuf, actualBuf);
-  return valid ? { valid: true, scope: entry.scope } : { valid: false };
+  return valid ? { valid: true, scope: entry.scope, uid: entry.uid } : { valid: false };
 }
 
 export function saveSessionToken(
@@ -158,7 +163,7 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
   return `<!doctype html>
 <html>
   <head><meta charset="utf-8" /><title>HACKERA GitHub Authorization</title></head>
-  <body style="background:#0B0C0E;color:#E6E8EA;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+  <body style="background:#FFFFFF;color:#25251F;font-family:Inter,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
     <script>
       (function () {
         var msg = ${safeJson};

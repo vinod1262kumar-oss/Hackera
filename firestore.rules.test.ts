@@ -16,10 +16,12 @@ describe('Firestore Security Rules Dirty Dozen Structural Audit', () => {
     for (const helper of [
       'isValidUserProfile',
       'isValidProject',
-      'isValidScan',
+      'isValidAssessment',
       'isValidFinding',
-      'isValidPullRequestRecord',
-      'isValidAuditLog',
+      'isValidProtectionPolicy',
+      'isValidProtectionEvent',
+      'isValidGithubFixRun',
+      'isValidActivityItem',
     ]) {
       expect(rulesContent).toContain(`function ${helper}(data)`);
     }
@@ -30,10 +32,11 @@ describe('Firestore Security Rules Dirty Dozen Structural Audit', () => {
     expect(rulesContent).toContain('isValidId(');
   });
 
-  it('enforces owner-scoped list queries, terminal state locking, and PII isolation', () => {
+  it('enforces owner-scoped list queries, append-only logs, and PII isolation', () => {
     expect(rulesContent).toMatch(/match \/users\/\{userId\}[\s\S]*allow list:\s*if false;/);
     expect(rulesContent).toContain('allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;');
-    expect(rulesContent).toContain("!(existing().status in ['resolved', 'dismissed'])");
-    expect(rulesContent).toContain("!(existing().status in ['merged', 'closed'])");
+    expect(rulesContent).toContain("!(existing().status == 'accepted_risk' && incoming().status == 'verified_resolved')");
+    expect(rulesContent).toMatch(/match \/assessments\/\{assessmentId\}[\s\S]*allow update:\s*if false;/);
+    expect(rulesContent).toMatch(/match \/activityLogs\/\{logId\}[\s\S]*allow update:\s*if false;/);
   });
 });
