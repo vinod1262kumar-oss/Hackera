@@ -24,8 +24,20 @@ import {
   issueServerGuardKey,
   upsertServerGuardPolicy,
 } from '../server/guardStore.ts';
-import { generateWorkspaceActionGuide } from '../server/ai-advisor.ts';
-import { parseRepoSlug } from '../server/github-autofix.ts';
+import {
+  generateWorkspaceActionGuide,
+  isGeminiInCooldown,
+  isGeminiQuotaError,
+  markGeminiCooldown,
+} from '../server/ai-advisor.ts';
+import { parseRepoSlug, planImportantRepoFixes } from '../server/github-autofix.ts';
+import {
+  compareAuditSnapshots,
+  deduplicateAgenticFindings,
+  inspectHtmlDocument,
+  runAgenticGithubAudit,
+  runAgenticWebsiteAudit,
+} from '../server/agentic-auditor.ts';
 
 describe('HACKERA Security & Scanner Engine', () => {
   it('detects SQL injection, command injection, XSS, and permission flaws accurately', () => {
@@ -276,6 +288,194 @@ describe('HACKERA Security & Scanner Engine', () => {
       slug: 'octocat/Hello-World',
     });
     expect(() => parseRepoSlug('not-a-valid-slug')).toThrow();
+  });
+
+  it('enforces SSRF and target validation in Agentic Auditor entry points', async () => {
+    await expect(
+      runAgenticWebsiteAudit({ target: 'http://127.0.0.1:3000' }),
+    ).rejects.toThrow();
+    await expect(
+      runAgenticWebsiteAudit({ target: 'http://169.254.169.254/latest/meta-data' }),
+    ).rejects.toThrow();
+    await expect(
+      runAgenticWebsiteAudit({ target: 'file:///etc/passwd' }),
+    ).rejects.toThrow();
+    await expect(
+      runAgenticGithubAudit({ target: '../etc/passwd' }),
+    ).rejects.toThrow();
+  });
+
+  it('inspects HTML metadata, accessibility, mixed content, and internal links accurately', () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head>
+          <script src="https://cdn.example.com/lib.js"></script>
+        </head>
+        <body>
+          <img src="http://insecure.example.com/banner.png" />
+          <form><input type="email" /></form>
+          <a href="/pricing">Pricing</a>
+          <a href="/docs">Docs</a>
+          <a href="https://external.example.net/other">External</a>
+          <a href="mailto:test@example.com">Mail</a>
+        </body>
+      </html>
+    `;
+    const result = inspectHtmlDocument(html, new URL('https://app.example.com/'));
+    const ruleKeys = result.findings.map((f) => f.ruleKey);
+
+    expect(ruleKeys).toContain('web_missing_title');
+    expect(ruleKeys).toContain('web_missing_html_lang');
+    expect(ruleKeys).toContain('web_images_missing_alt');
+    expect(ruleKeys).toContain('web_unlabeled_form_inputs');
+    expect(ruleKeys).toContain('web_external_script_no_sri');
+    expect(ruleKeys).toContain('web_mixed_content_assets');
+    expect(result.internalLinks).toEqual([
+      'https://app.example.com/pricing',
+      'https://app.example.com/docs',
+    ]);
+  });
+
+  it('deduplicates findings and compares previous vs latest audit snapshots cleanly', () => {
+    const deduped = deduplicateAgenticFindings([
+      {
+        ruleKey: 'missing_csp',
+        title: 'Missing CSP',
+        severity: 'medium',
+        confidence: 'medium',
+        disposition: 'potential',
+        affectedLocation: 'https://example.com',
+        category: 'headers',
+        priorityOrder: 40,
+        evidence: 'First observation',
+        plainSummary: 'No CSP',
+        whyItMatters: 'XSS exposure',
+        nextAction: 'Add CSP',
+        remediationGuide: '1. Add CSP',
+        fixSnippet: '',
+        aiEnhanced: false,
+      },
+      {
+        ruleKey: 'missing_csp',
+        title: 'Missing CSP',
+        severity: 'high',
+        confidence: 'high',
+        disposition: 'confirmed',
+        affectedLocation: 'https://example.com',
+        category: 'headers',
+        priorityOrder: 20,
+        evidence: 'Confirmed absent in response headers',
+        plainSummary: 'No CSP',
+        whyItMatters: 'XSS exposure',
+        nextAction: 'Add CSP',
+        remediationGuide: '1. Add CSP',
+        fixSnippet: '',
+        aiEnhanced: false,
+      },
+    ]);
+
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].severity).toBe('high');
+    expect(deduped[0].disposition).toBe('confirmed');
+
+    const diff = compareAuditSnapshots({
+      previousAssessmentId: 'asmt_prev_1',
+      previousAuditDate: '2026-12-01T00:00:00.000Z',
+      previousFindings: [
+        { ruleKey: 'missing_hsts', title: 'Missing HSTS', severity: 'medium' },
+        { ruleKey: 'missing_csp', title: 'Missing CSP', severity: 'high' },
+      ],
+      currentFindings: [
+        { ruleKey: 'missing_csp', title: 'Missing CSP', severity: 'high' },
+        { ruleKey: 'web_broken_internal_links', title: 'Broken links', severity: 'medium' },
+      ],
+    });
+
+    expect(diff.resolved.map((f) => f.ruleKey)).toEqual(['missing_hsts']);
+    expect(diff.unchanged.map((f) => f.ruleKey)).toEqual(['missing_csp']);
+    expect(diff.newlyDetected.map((f) => f.ruleKey)).toEqual(['web_broken_internal_links']);
+  });
+
+  it('detects Gemini 429 quota exhaustion and activates deterministic fallback cooldown', async () => {
+    const sample429 = new Error(
+      '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","retryDelay":"120s"}}',
+    );
+    expect(isGeminiQuotaError(sample429)).toBe(true);
+    markGeminiCooldown(sample429);
+    expect(isGeminiInCooldown()).toBe(true);
+
+    const guide = await generateWorkspaceActionGuide({
+      projectsCount: 0,
+      githubConnected: false,
+      canCreatePullRequests: false,
+      openFindings: [],
+      verifiedFixesCount: 0,
+      guardEventsCount: 0,
+      activeTab: 'overview',
+      question: 'What should I do first?',
+    });
+    expect(guide.aiAvailable).toBe(false);
+    expect(guide.directAnswer).toContain('quota');
+    expect(guide.whatToDoNext.length).toBeGreaterThan(0);
+  });
+
+  it('plans deterministic GitHub fixes for deep static findings using prefetchedFiles', async () => {
+    const fakeGoogleKey = ['AIza', 'SyD1234567890abcdef1234567890abcdef12'].join('');
+    const prefetchedFiles = [
+      { path: '.gitignore', content: 'node_modules/\n' },
+      { path: '.env.example', content: 'PORT=3000\n' },
+      { path: 'src/exec.ts', content: 'spawn("ls", [], { shell: true });\n' },
+      { path: 'src/tls.ts', content: 'const agent = { rejectUnauthorized: false };\n' },
+      { path: 'src/keys.ts', content: `export const KEY = "${fakeGoogleKey}";\n` },
+    ];
+    const baseFinding = {
+      title: 'Test',
+      severity: 'high' as const,
+      category: 'secrets' as const,
+      priorityOrder: 10,
+      evidence: 'Test evidence',
+      plainSummary: 'Test summary',
+      whyItMatters: 'Test impact',
+      nextAction: 'Fix it',
+      remediationGuide: '1. Fix it',
+      fixSnippet: '',
+    };
+
+    const fixes = await planImportantRepoFixes({
+      slug: 'octocat/demo',
+      defaultBranch: 'main',
+      treePaths: [
+        '.gitignore',
+        '.env.example',
+        '.github/dependabot.yml',
+        'src/exec.ts',
+        'src/tls.ts',
+        'src/keys.ts',
+      ],
+      prefetchedFiles,
+      findings: [
+        { ...baseFinding, ruleKey: 'repo_tracked_env_or_keys' },
+        { ...baseFinding, ruleKey: 'SEC-CMDI-001_src/exec.ts' },
+        { ...baseFinding, ruleKey: 'SEC-TLS-001_src/tls.ts' },
+        { ...baseFinding, ruleKey: 'secret_google_api_key_src/keys.ts', severity: 'critical' },
+      ],
+    });
+
+    const files = fixes.map((f) => f.filePath);
+    expect(files).toContain('.gitignore');
+    expect(files).toContain('src/exec.ts');
+    expect(files).toContain('src/tls.ts');
+    expect(files).toContain('src/keys.ts');
+    expect(files).toContain('.env.example');
+
+    const keyFix = fixes.find((f) => f.filePath === 'src/keys.ts');
+    expect(keyFix?.updatedContent).toContain('process.env.GOOGLE_API_KEY');
+    expect(keyFix?.updatedContent).not.toContain(fakeGoogleKey);
+    expect(fixes.find((f) => f.filePath === 'src/exec.ts')?.updatedContent).toContain('shell: false');
+    expect(fixes.find((f) => f.filePath === 'src/tls.ts')?.updatedContent).toContain(
+      'rejectUnauthorized: true',
+    );
   });
 });
 

@@ -202,9 +202,29 @@ export async function planImportantRepoFixes(opts: {
   defaultBranch: string;
   treePaths: string[];
   findings: DetectedFinding[];
+  prefetchedFiles?: Array<{ path: string; content: string }>;
 }): Promise<ProposedRepoFix[]> {
-  const { token, slug, defaultBranch, treePaths, findings } = opts;
+  const { token, slug, defaultBranch, treePaths, findings, prefetchedFiles } = opts;
   const proposed: ProposedRepoFix[] = [];
+  const fileCache = new Map<string, { exists: boolean; content: string; sha: string | null }>();
+  if (prefetchedFiles) {
+    for (const pf of prefetchedFiles) {
+      fileCache.set(assertSafeRepoFilePath(pf.path), {
+        exists: true,
+        content: pf.content,
+        sha: null,
+      });
+    }
+  }
+
+  const readRepoFile = async (filePath: string) => {
+    const safePath = assertSafeRepoFilePath(filePath);
+    const cached = fileCache.get(safePath);
+    if (cached) return cached;
+    const fetched = await getRepoFile(token, slug, safePath, defaultBranch);
+    fileCache.set(safePath, fetched);
+    return fetched;
+  };
 
   // 1. Root .gitignore protection (missing .gitignore or missing secret exclusions)
   const hasGitignoreFinding = findings.some(
@@ -212,7 +232,7 @@ export async function planImportantRepoFixes(opts: {
       f.ruleKey === 'repo_missing_gitignore' ||
       f.ruleKey === 'repo_tracked_env_or_keys',
   );
-  const gitignoreFile = await getRepoFile(token, slug, '.gitignore', defaultBranch);
+  const gitignoreFile = await readRepoFile('.gitignore');
   const requiredIgnoreRules = [
     'node_modules/',
     '.env',
@@ -268,7 +288,7 @@ export async function planImportantRepoFixes(opts: {
     (f) => f.ruleKey === 'unpinned_or_insecure_deps',
   );
   if ((osvFindings.length > 0 || unpinnedFinding) && treePaths.includes('package.json')) {
-    const pkgFile = await getRepoFile(token, slug, 'package.json', defaultBranch);
+    const pkgFile = await readRepoFile('package.json');
     if (pkgFile.exists && pkgFile.content) {
       try {
         const parsed = JSON.parse(pkgFile.content) as {
@@ -346,7 +366,7 @@ export async function planImportantRepoFixes(opts: {
   );
   for (const ef of expressFindings) {
     const filePath = ef.ruleKey.replace('express_x_powered_by_', '');
-    const file = await getRepoFile(token, slug, filePath, defaultBranch);
+    const file = await readRepoFile(filePath);
     if (file.exists && file.content) {
       const expressDeclRegex =
         /(const|let|var)\s+([a-zA-Z0-9_$]+)\s*=\s*express\s*\(\s*\)\s*;?/;
@@ -373,33 +393,33 @@ export async function planImportantRepoFixes(opts: {
     }
   }
 
-  // 4. Hardcoded secret replacements & unsafe shell: true fixes in scanned files
+  // 4. Hardcoded secret replacements, unsafe shell: true, and TLS verify fixes across scanned files
   const secretRuleConfigs: Array<{
-    prefix: string;
+    prefixes: string[];
     regex: RegExp;
     envName: string;
     title: string;
   }> = [
     {
-      prefix: 'secret_google_api_key_',
-      regex: /['"`]AIza[0-9A-Za-z\-_]{35}['"`]/g,
+      prefixes: ['secret_google_api_key_', 'SECRET-GOOGLE-001_'],
+      regex: /(?:['"`])?AIza[0-9A-Za-z\-_]{35}(?:['"`])?/g,
       envName: 'GOOGLE_API_KEY',
       title: 'Replace hardcoded Google API key with environment variable',
     },
     {
-      prefix: 'secret_stripe_live_',
-      regex: /['"`]sk_live_[0-9a-zA-Z]{20,}['"`]/g,
+      prefixes: ['secret_stripe_live_', 'SECRET-STRIPE-001_'],
+      regex: /['"`](?:sk|rk)_live_[0-9a-zA-Z]{20,}['"`]/g,
       envName: 'STRIPE_SECRET_KEY',
       title: 'Replace hardcoded Stripe key with environment variable',
     },
     {
-      prefix: 'secret_github_pat_',
-      regex: /['"`]ghp_[0-9a-zA-Z]{30,}['"`]/g,
+      prefixes: ['secret_github_pat_', 'SECRET-GH-001_'],
+      regex: /['"`](?:ghp_[0-9a-zA-Z]{30,}|github_pat_[0-9a-zA-Z_]{30,})['"`]/g,
       envName: 'GITHUB_TOKEN',
       title: 'Replace hardcoded GitHub token with environment variable',
     },
     {
-      prefix: 'secret_aws_key_',
+      prefixes: ['secret_aws_key_', 'SECRET-AWS-001_'],
       regex: /['"`]AKIA[0-9A-Z]{16}['"`]/g,
       envName: 'AWS_ACCESS_KEY_ID',
       title: 'Replace hardcoded AWS access key with environment variable',
@@ -407,14 +427,17 @@ export async function planImportantRepoFixes(opts: {
   ];
 
   const trackedSecretFiles = new Set<string>();
+  const trackedShellFiles = new Set<string>();
+  const trackedTlsFiles = new Set<string>();
   const envExampleVars = new Set<string>();
 
   for (const f of findings) {
     for (const cfg of secretRuleConfigs) {
-      if (f.ruleKey.startsWith(cfg.prefix)) {
-        const filePath = f.ruleKey.replace(cfg.prefix, '');
-        if (trackedSecretFiles.has(`${filePath}:${cfg.envName}`)) continue;
-        const file = await getRepoFile(token, slug, filePath, defaultBranch);
+      const matchedPrefix = cfg.prefixes.find((p) => f.ruleKey.startsWith(p));
+      if (matchedPrefix) {
+        const filePath = f.ruleKey.slice(matchedPrefix.length);
+        if (!filePath || trackedSecretFiles.has(`${filePath}:${cfg.envName}`)) continue;
+        const file = await readRepoFile(filePath);
         if (file.exists && cfg.regex.test(file.content)) {
           cfg.regex.lastIndex = 0;
           const nextContent = file.content.replace(
@@ -439,29 +462,63 @@ export async function planImportantRepoFixes(opts: {
       }
     }
 
-    if (f.ruleKey.startsWith('unsafe_exec_eval_')) {
-      const filePath = f.ruleKey.replace('unsafe_exec_eval_', '');
-      const file = await getRepoFile(token, slug, filePath, defaultBranch);
-      if (file.exists && /shell\s*:\s*true/.test(file.content)) {
-        const nextContent = file.content.replace(/shell\s*:\s*true/g, 'shell: false');
-        proposed.push({
-          id: `fix_shell_false_${filePath}`,
-          ruleKey: f.ruleKey,
-          title: `Disable shell execution (shell: false) in ${filePath}`,
-          severity: 'high',
-          filePath,
-          action: 'update',
-          summary: `Updates child_process options from shell: true to shell: false in ${filePath} to block shell command injection.`,
-          beforePreview: 'shell: true',
-          afterPreview: 'shell: false',
-          updatedContent: nextContent,
-        });
+    const shellPrefix = f.ruleKey.startsWith('unsafe_exec_eval_')
+      ? 'unsafe_exec_eval_'
+      : f.ruleKey.startsWith('SEC-CMDI-001_')
+        ? 'SEC-CMDI-001_'
+        : null;
+    if (shellPrefix) {
+      const filePath = f.ruleKey.slice(shellPrefix.length);
+      if (filePath && !trackedShellFiles.has(filePath)) {
+        const file = await readRepoFile(filePath);
+        if (file.exists && /shell\s*:\s*true/.test(file.content)) {
+          trackedShellFiles.add(filePath);
+          const nextContent = file.content.replace(/shell\s*:\s*true/g, 'shell: false');
+          proposed.push({
+            id: `fix_shell_false_${filePath}`,
+            ruleKey: f.ruleKey,
+            title: `Disable shell execution (shell: false) in ${filePath}`,
+            severity: 'high',
+            filePath,
+            action: 'update',
+            summary: `Updates child_process options from shell: true to shell: false in ${filePath} to block shell command injection.`,
+            beforePreview: 'shell: true',
+            afterPreview: 'shell: false',
+            updatedContent: nextContent,
+          });
+        }
+      }
+    }
+
+    if (f.ruleKey.startsWith('SEC-TLS-001_')) {
+      const filePath = f.ruleKey.slice('SEC-TLS-001_'.length);
+      if (filePath && !trackedTlsFiles.has(filePath)) {
+        const file = await readRepoFile(filePath);
+        if (file.exists && /rejectUnauthorized\s*:\s*false/.test(file.content)) {
+          trackedTlsFiles.add(filePath);
+          const nextContent = file.content.replace(
+            /rejectUnauthorized\s*:\s*false/g,
+            'rejectUnauthorized: true',
+          );
+          proposed.push({
+            id: `fix_tls_verify_${filePath}`,
+            ruleKey: f.ruleKey,
+            title: `Enforce TLS certificate validation in ${filePath}`,
+            severity: 'high',
+            filePath,
+            action: 'update',
+            summary: `Replaces rejectUnauthorized: false with rejectUnauthorized: true in ${filePath} to prevent man-in-the-middle interception.`,
+            beforePreview: 'rejectUnauthorized: false',
+            afterPreview: 'rejectUnauthorized: true',
+            updatedContent: nextContent,
+          });
+        }
       }
     }
   }
 
   if (envExampleVars.size > 0) {
-    const envExample = await getRepoFile(token, slug, '.env.example', defaultBranch);
+    const envExample = await readRepoFile('.env.example');
     const missingEnvLines = Array.from(envExampleVars)
       .filter((v) => !envExample.content.includes(`${v}=`))
       .map((v) => `${v}=`);

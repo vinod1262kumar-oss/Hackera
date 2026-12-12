@@ -16,6 +16,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  ScanSearch,
   Shield,
   ShieldCheck,
   Trash2,
@@ -42,6 +43,7 @@ import type {
   SystemCapabilities,
 } from '../types';
 import { ActionCenterView } from './ActionCenterView';
+import { AgenticAuditorView } from './AgenticAuditorView';
 import { AiGuidePanel } from './AiGuidePanel';
 import { ConnectProjectModal } from './ConnectProjectModal';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -263,6 +265,7 @@ export function Workspace({ onOpen404 }: { onOpen404?: () => void }) {
     icon: typeof LayoutDashboard;
   }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'agentic_auditor', label: 'Agentic Auditor', icon: ScanSearch },
     { id: 'projects', label: 'Projects', icon: FolderKanban },
     { id: 'findings', label: 'Priority Fixes', icon: ListChecks },
     { id: 'integrations', label: 'Integrations', icon: Plug },
@@ -274,6 +277,7 @@ export function Workspace({ onOpen404 }: { onOpen404?: () => void }) {
 
   const pageHeading: Record<GuideTargetTab, string> = {
     overview: 'Security overview',
+    agentic_auditor: 'Agentic Website & Application Auditor',
     projects: 'Connected projects',
     findings: 'Prioritized findings & fixes',
     integrations: 'GitHub & AI integrations',
@@ -1112,6 +1116,19 @@ export function Workspace({ onOpen404 }: { onOpen404?: () => void }) {
                       </div>
                     )}
                   </div>
+                )}
+
+                {/* AGENTIC AUDITOR TAB */}
+                {activeTab === 'agentic_auditor' && (
+                  <AgenticAuditorView
+                    projects={data.projects}
+                    assessments={data.assessments}
+                    findings={enrichedFindings}
+                    integrationStatus={data.integrationStatus}
+                    onDataChanged={loadOverview}
+                    onFindingUpdated={handleFindingUpdated}
+                    onOpenIntegrations={() => setActiveTab('integrations')}
+                  />
                 )}
 
                 {/* INTEGRATIONS TAB */}

@@ -16,9 +16,14 @@ import {
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import type {
   ActivityItem,
+  AgenticAuditResult,
   Assessment,
   AssetType,
+  AuditComparisonResult,
+  AuditFindingFingerprint,
   Finding,
+  FindingConfidence,
+  FindingDisposition,
   FindingSeverity,
   FindingStatus,
   GithubFixRun,
@@ -35,6 +40,9 @@ export interface ServerDetectedFinding {
   ruleKey: string;
   title: string;
   severity: FindingSeverity;
+  confidence?: FindingConfidence;
+  disposition?: FindingDisposition;
+  affectedLocation?: string;
   category: string;
   priorityOrder: number;
   evidence: string;
@@ -43,6 +51,7 @@ export interface ServerDetectedFinding {
   nextAction: string;
   remediationGuide: string;
   fixSnippet: string;
+  aiEnhanced?: boolean;
 }
 
 export interface ServerScanOutcome {
@@ -258,6 +267,11 @@ export async function loadWorkspaceOverview(uid: string): Promise<{
         ruleKey: String(d.ruleKey),
         title: String(d.title),
         severity: d.severity as FindingSeverity,
+        ...(d.confidence ? { confidence: d.confidence as FindingConfidence } : {}),
+        ...(d.disposition ? { disposition: d.disposition as FindingDisposition } : {}),
+        ...(typeof d.affectedLocation === 'string' && d.affectedLocation
+          ? { affectedLocation: String(d.affectedLocation) }
+          : {}),
         category: String(d.category),
         status: d.status as FindingStatus,
         priorityOrder: Number(d.priorityOrder ?? 0),
@@ -484,6 +498,11 @@ async function persistOutcomeToFirestore(opts: {
       await updateDoc(doc(db, 'findings', existing.id), {
         assessmentId,
         severity: detected.severity,
+        ...(detected.confidence ? { confidence: detected.confidence } : {}),
+        ...(detected.disposition ? { disposition: detected.disposition } : {}),
+        ...(detected.affectedLocation
+          ? { affectedLocation: detected.affectedLocation.slice(0, 300) }
+          : {}),
         priorityOrder: detected.priorityOrder,
         evidence: detected.evidence.slice(0, 4000),
         status: nextStatus,
@@ -503,6 +522,11 @@ async function persistOutcomeToFirestore(opts: {
         ruleKey: detected.ruleKey.slice(0, 260),
         title: detected.title.slice(0, 260),
         severity: detected.severity,
+        ...(detected.confidence ? { confidence: detected.confidence } : {}),
+        ...(detected.disposition ? { disposition: detected.disposition } : {}),
+        ...(detected.affectedLocation
+          ? { affectedLocation: detected.affectedLocation.slice(0, 300) }
+          : {}),
         category: detected.category.slice(0, 80),
         status: 'open',
         priorityOrder: Math.max(0, Math.floor(detected.priorityOrder)),
@@ -512,7 +536,7 @@ async function persistOutcomeToFirestore(opts: {
         nextAction: detected.nextAction.slice(0, 2000),
         remediationGuide: detected.remediationGuide.slice(0, 6000),
         fixSnippet: (detected.fixSnippet ?? '').slice(0, 8000),
-        aiEnhanced: false,
+        aiEnhanced: Boolean(detected.aiEnhanced),
         verificationNote: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -521,6 +545,231 @@ async function persistOutcomeToFirestore(opts: {
   }
 
   return { assessmentId, summary: outcome.summary };
+}
+
+export function compareAuditFingerprints(params: {
+  previousAssessmentId: string;
+  previousAuditDate: string;
+  previousFindings: AuditFindingFingerprint[];
+  currentFindings: AuditFindingFingerprint[];
+}): AuditComparisonResult {
+  const prevMap = new Map<string, AuditFindingFingerprint>();
+  for (const pf of params.previousFindings) prevMap.set(pf.ruleKey, pf);
+
+  const currMap = new Map<string, AuditFindingFingerprint>();
+  for (const cf of params.currentFindings) currMap.set(cf.ruleKey, cf);
+
+  const resolved: AuditFindingFingerprint[] = [];
+  const newlyDetected: AuditFindingFingerprint[] = [];
+  const unchanged: AuditFindingFingerprint[] = [];
+
+  for (const [key, pf] of prevMap.entries()) {
+    if (!currMap.has(key)) resolved.push(pf);
+    else unchanged.push(currMap.get(key)!);
+  }
+  for (const [key, cf] of currMap.entries()) {
+    if (!prevMap.has(key)) newlyDetected.push(cf);
+  }
+
+  return {
+    previousAssessmentId: params.previousAssessmentId,
+    previousAuditDate: params.previousAuditDate,
+    resolved,
+    newlyDetected,
+    unchanged,
+  };
+}
+
+export async function saveAgenticAuditToFirestore(
+  uid: string,
+  audit: AgenticAuditResult,
+): Promise<{
+  projectId: string;
+  assessmentId: string;
+  comparison: AuditComparisonResult | null;
+}> {
+  try {
+    const existingProjSnap = await getDocs(
+      query(collection(db, 'projects'), where('ownerId', '==', uid)),
+    );
+    const normalizedTarget = audit.target.trim().toLowerCase();
+    const matchedProj = existingProjSnap.docs.find((dSnap) => {
+      const d = dSnap.data();
+      return (
+        d.assetType === audit.targetType &&
+        String(d.target ?? '').trim().toLowerCase() === normalizedTarget
+      );
+    });
+
+    let projectId: string;
+    let previousAssessment: Assessment | null = null;
+
+    if (matchedProj) {
+      projectId = matchedProj.id;
+      const assessSnap = await getDocs(
+        query(collection(db, 'assessments'), where('ownerId', '==', uid)),
+      );
+      const completedForProject = assessSnap.docs
+        .map((dSnap) => {
+          const d = dSnap.data();
+          return {
+            id: dSnap.id,
+            ownerId: String(d.ownerId),
+            projectId: String(d.projectId),
+            triggerType: d.triggerType as Assessment['triggerType'],
+            status: d.status as 'completed' | 'failed',
+            summary: String(d.summary),
+            checksRun: Number(d.checksRun ?? 0),
+            findingsCount: Number(d.findingsCount ?? 0),
+            errorDetail: d.errorDetail ? String(d.errorDetail) : null,
+            rawSnapshot: safeParseJson<Record<string, unknown> | null>(
+              d.rawSnapshotJson,
+              null,
+            ),
+            createdAt: toIsoString(d.createdAt),
+          };
+        })
+        .filter(
+          (a) => a.projectId === projectId && a.status === 'completed',
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        );
+
+      previousAssessment =
+        completedForProject.find((a) => a.triggerType === 'agentic_audit') ??
+        completedForProject[0] ??
+        null;
+    } else {
+      projectId = makeId('proj');
+      await setDoc(doc(db, 'projects', projectId), {
+        ownerId: uid,
+        name: audit.targetName.slice(0, 100),
+        assetType: audit.targetType,
+        target: audit.target.slice(0, 400),
+        description: 'Audited with HACKERA Agentic Auditor',
+        connectionVerified: audit.connectionVerified,
+        connectionMetaJson: JSON.stringify(audit.connectionMeta ?? {}).slice(0, 4000),
+        lastCheckedAt: serverTimestamp(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(doc(db, 'protectionPolicies', projectId), {
+        ownerId: uid,
+        projectId,
+        blockPromptInjection: true,
+        redactPii: true,
+        blockSecretLeakage: true,
+        maxPayloadChars: 16000,
+        rateLimitPerMin: 60,
+        monthlyAiBudgetUsd: 100,
+        allowedOrigins: '',
+        guardKeyPrefix: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await apiFetch('/api/protect/sync', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId,
+          rules: {
+            blockPromptInjection: true,
+            redactPii: true,
+            blockSecretLeakage: true,
+            maxPayloadChars: 16000,
+            rateLimitPerMin: 60,
+            monthlyAiBudgetUsd: 100,
+            allowedOrigins: '',
+          },
+        }),
+      }).catch(() => undefined);
+    }
+
+    let previousFingerprints: AuditFindingFingerprint[] = [];
+    if (previousAssessment) {
+      const snapList = previousAssessment.rawSnapshot?.findingFingerprints;
+      if (Array.isArray(snapList)) {
+        previousFingerprints = snapList.filter(
+          (item): item is AuditFindingFingerprint =>
+            Boolean(item && typeof item === 'object' && 'ruleKey' in item),
+        );
+      } else {
+        const prevFindingsSnap = await getDocs(
+          query(collection(db, 'findings'), where('ownerId', '==', uid)),
+        );
+        previousFingerprints = prevFindingsSnap.docs
+          .map((dSnap) => dSnap.data())
+          .filter(
+            (d) =>
+              String(d.projectId) === projectId &&
+              (d.status === 'open' || d.status === 'in_progress'),
+          )
+          .map((d) => ({
+            ruleKey: String(d.ruleKey),
+            title: String(d.title),
+            severity: d.severity as FindingSeverity,
+            disposition: d.disposition as FindingDisposition | undefined,
+            affectedLocation:
+              typeof d.affectedLocation === 'string'
+                ? d.affectedLocation
+                : undefined,
+          }));
+      }
+    }
+
+    const { assessmentId } = await persistOutcomeToFirestore({
+      uid,
+      projectId,
+      triggerType: 'agentic_audit',
+      outcome: {
+        connectionVerified: audit.connectionVerified,
+        connectionMeta: audit.connectionMeta,
+        checksRun: audit.checksRun,
+        summary: audit.overallSummary,
+        rawSnapshot: audit.rawSnapshot,
+        findings: audit.findings,
+        errorDetail: audit.errorDetail,
+      },
+    });
+
+    const currentFingerprints: AuditFindingFingerprint[] = audit.findings.map((f) => ({
+      ruleKey: f.ruleKey,
+      title: f.title,
+      severity: f.severity,
+      disposition: f.disposition,
+      affectedLocation: f.affectedLocation,
+    }));
+
+    const comparison =
+      previousAssessment && audit.connectionVerified
+        ? compareAuditFingerprints({
+            previousAssessmentId: previousAssessment.id,
+            previousAuditDate: previousAssessment.createdAt,
+            previousFindings: previousFingerprints,
+            currentFindings: currentFingerprints,
+          })
+        : null;
+
+    await recordActivity(
+      uid,
+      'agentic_audit_completed',
+      `Agentic audit (${audit.auditId}) on "${audit.targetName}" (${audit.targetType}): ${audit.findings.length} finding(s) across ${audit.checksRun} checks`,
+      projectId,
+    );
+
+    return { projectId, assessmentId, comparison };
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.includes('Missing or insufficient permissions')
+    ) {
+      handleFirestoreError(err, OperationType.WRITE, 'assessments');
+    }
+    throw err;
+  }
 }
 
 export async function connectAndScanProject(

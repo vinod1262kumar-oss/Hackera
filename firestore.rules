@@ -97,7 +97,7 @@ service cloud.firestore {
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidId(data.projectId)
-        && data.triggerType in ['initial_check', 'manual_recheck', 'fix_verification', 'action_center_inspect']
+        && data.triggerType in ['initial_check', 'manual_recheck', 'fix_verification', 'action_center_inspect', 'agentic_audit']
         && data.status in ['completed', 'failed']
         && isBoundedString(data.summary, 1, 2000)
         && data.checksRun is int && data.checksRun >= 0
@@ -116,7 +116,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'projectId', 'assessmentId', 'ruleKey', 'title',
-          'severity', 'category', 'status', 'priorityOrder', 'evidence',
+          'severity', 'confidence', 'disposition', 'affectedLocation',
+          'category', 'status', 'priorityOrder', 'evidence',
           'plainSummary', 'whyItMatters', 'nextAction', 'remediationGuide',
           'fixSnippet', 'aiEnhanced', 'verifiedAt', 'verificationNote',
           'createdAt', 'updatedAt'
@@ -127,7 +128,10 @@ service cloud.firestore {
         && isValidId(data.assessmentId)
         && isBoundedString(data.ruleKey, 1, 260)
         && isBoundedString(data.title, 1, 260)
-        && data.severity in ['critical', 'high', 'medium', 'low']
+        && data.severity in ['critical', 'high', 'medium', 'low', 'informational']
+        && (!('confidence' in data) || data.confidence in ['high', 'medium', 'low'])
+        && (!('disposition' in data) || data.disposition in ['confirmed', 'potential', 'informational'])
+        && (!('affectedLocation' in data) || isBoundedString(data.affectedLocation, 0, 300))
         && isBoundedString(data.category, 1, 80)
         && data.status in ['open', 'in_progress', 'verified_resolved', 'accepted_risk']
         && data.priorityOrder is int && data.priorityOrder >= 0
@@ -310,8 +314,8 @@ service cloud.firestore {
           ])
           // Re-check evidence update
           || incoming().diff(existing()).affectedKeys().hasOnly([
-            'assessmentId', 'severity', 'priorityOrder', 'evidence',
-            'status', 'verifiedAt', 'verificationNote', 'updatedAt'
+            'assessmentId', 'severity', 'confidence', 'disposition', 'affectedLocation',
+            'priorityOrder', 'evidence', 'status', 'verifiedAt', 'verificationNote', 'updatedAt'
           ])
           // AI plain-English explanation enhancement
           || incoming().diff(existing()).affectedKeys().hasOnly([

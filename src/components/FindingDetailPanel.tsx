@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -28,6 +28,7 @@ const SEVERITY_LABELS: Record<Finding['severity'], string> = {
   high: 'High priority',
   medium: 'Medium priority',
   low: 'Low priority',
+  informational: 'Informational',
 };
 
 const SEVERITY_TEXT_COLORS: Record<Finding['severity'], string> = {
@@ -35,6 +36,7 @@ const SEVERITY_TEXT_COLORS: Record<Finding['severity'], string> = {
   high: 'text-[var(--danger)]',
   medium: 'text-[var(--warning)]',
   low: 'text-[var(--text-secondary)]',
+  informational: 'text-[var(--text-muted)]',
 };
 
 const STATUS_LABELS: Record<FindingStatus, string> = {
@@ -69,6 +71,13 @@ export function FindingDetailPanel({
   const [statusBusy, setStatusBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAiNote(null);
+    setVerifyFeedback(null);
+    setActionError(null);
+    setQuestion('');
+  }, [finding.id]);
 
   const displaySummary = aiNote?.plainExplanation ?? finding.plainSummary;
   const displayImpact = aiNote?.businessImpact ?? finding.whyItMatters;
@@ -162,17 +171,37 @@ export function FindingDetailPanel({
     <div className="glass-card rounded-2xl">
       <div className="border-b border-[var(--border)] px-6 py-5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span
               className={`font-semibold ${SEVERITY_TEXT_COLORS[finding.severity]}`}
             >
               {SEVERITY_LABELS[finding.severity]}
             </span>
+            {finding.disposition && (
+              <>
+                <span className="text-[var(--text-muted)]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="capitalize text-[var(--text-secondary)]">
+                  {finding.disposition}
+                </span>
+              </>
+            )}
+            {finding.confidence && (
+              <>
+                <span className="text-[var(--text-muted)]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="capitalize text-[var(--text-secondary)]">
+                  {finding.confidence} confidence
+                </span>
+              </>
+            )}
             <span className="text-[var(--text-muted)]" aria-hidden="true">
               ·
             </span>
             <span className="capitalize text-[var(--text-secondary)]">
-              {finding.category.replace('_', ' ')}
+              {finding.category.replace(/_/g, ' ')}
             </span>
           </div>
           <span className="text-xs font-medium text-[var(--sea-green-dark)]">
@@ -183,6 +212,11 @@ export function FindingDetailPanel({
         <h3 className="mt-2 font-display text-lg font-semibold text-[var(--text-primary)]">
           {finding.title}
         </h3>
+        {finding.affectedLocation && (
+          <p className="mt-1 font-mono text-xs text-[var(--sea-green-deep)] break-all">
+            Affected target: {finding.affectedLocation}
+          </p>
+        )}
         {finding.projectName && (
           <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
             Project: {finding.projectName} ({finding.projectTarget})

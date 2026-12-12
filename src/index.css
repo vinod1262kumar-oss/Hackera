@@ -212,3 +212,29 @@
     scroll-behavior: auto !important;
   }
 }
+
+@media print {
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+
+  body,
+  .ambient-canvas {
+    background: #FFFFFF !important;
+    background-image: none !important;
+  }
+
+  .glass-card,
+  .glass-sage {
+    background: #FFFFFF !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+    border-color: #D1DDD8 !important;
+  }
+
+  .print-only-report {
+    display: block !important;
+  }
+}

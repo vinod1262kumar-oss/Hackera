@@ -31,7 +31,12 @@ export interface Assessment {
   id: string;
   ownerId: string;
   projectId: string;
-  triggerType: 'initial_check' | 'manual_recheck' | 'fix_verification' | 'action_center_inspect';
+  triggerType:
+    | 'initial_check'
+    | 'manual_recheck'
+    | 'fix_verification'
+    | 'action_center_inspect'
+    | 'agentic_audit';
   status: 'completed' | 'failed';
   summary: string;
   checksRun: number;
@@ -41,7 +46,14 @@ export interface Assessment {
   createdAt: string;
 }
 
-export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+export type FindingSeverity =
+  | 'critical'
+  | 'high'
+  | 'medium'
+  | 'low'
+  | 'informational';
+export type FindingConfidence = 'high' | 'medium' | 'low';
+export type FindingDisposition = 'confirmed' | 'potential' | 'informational';
 export type FindingStatus =
   | 'open'
   | 'in_progress'
@@ -56,6 +68,9 @@ export interface Finding {
   ruleKey: string;
   title: string;
   severity: FindingSeverity;
+  confidence?: FindingConfidence;
+  disposition?: FindingDisposition;
+  affectedLocation?: string;
   category: string;
   status: FindingStatus;
   priorityOrder: number;
@@ -253,6 +268,7 @@ export interface SecurityReportPayload {
 
 export type GuideTargetTab =
   | 'overview'
+  | 'agentic_auditor'
   | 'projects'
   | 'findings'
   | 'integrations'
@@ -275,4 +291,77 @@ export interface WorkspaceGuideResult {
   headline: string;
   directAnswer: string | null;
   whatToDoNext: WorkspaceGuideStep[];
+}
+
+export interface AgenticStepRecord {
+  stepNumber: number;
+  id: string;
+  title: string;
+  status: 'completed' | 'skipped' | 'failed';
+  detail: string;
+  durationMs: number;
+}
+
+export interface AgenticFindingPayload {
+  ruleKey: string;
+  title: string;
+  severity: FindingSeverity;
+  confidence: FindingConfidence;
+  disposition: FindingDisposition;
+  affectedLocation: string;
+  category: string;
+  priorityOrder: number;
+  evidence: string;
+  plainSummary: string;
+  whyItMatters: string;
+  nextAction: string;
+  remediationGuide: string;
+  fixSnippet: string;
+  aiEnhanced: boolean;
+}
+
+export interface AgenticAuditResult {
+  auditId: string;
+  targetType: 'website' | 'github';
+  target: string;
+  targetName: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  connectionVerified: boolean;
+  connectionMeta: Record<string, unknown>;
+  checksRun: number;
+  overallSummary: string;
+  aiSummaryUsed: boolean;
+  severityCounts: Record<FindingSeverity, number>;
+  dispositionCounts: Record<FindingDisposition, number>;
+  steps: AgenticStepRecord[];
+  findings: AgenticFindingPayload[];
+  remediationPriority: string[];
+  checksNotPerformed: string[];
+  limitations: string[];
+  rawSnapshot: Record<string, unknown>;
+  errorDetail?: string;
+  githubFixContext?: {
+    repoFullName: string;
+    defaultBranch: string;
+    canCreatePullRequests?: boolean;
+    proposedFixes: ProposedRepoFix[];
+  };
+}
+
+export interface AuditFindingFingerprint {
+  ruleKey: string;
+  title: string;
+  severity: FindingSeverity;
+  disposition?: FindingDisposition;
+  affectedLocation?: string;
+}
+
+export interface AuditComparisonResult {
+  previousAssessmentId: string;
+  previousAuditDate: string;
+  resolved: AuditFindingFingerprint[];
+  newlyDetected: AuditFindingFingerprint[];
+  unchanged: AuditFindingFingerprint[];
 }

@@ -5,6 +5,10 @@ import cookieParser from 'cookie-parser';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  runAgenticGithubAudit,
+  runAgenticWebsiteAudit,
+} from './server/agentic-auditor.ts';
+import {
   explainFindingInPlainEnglish,
   generateWorkspaceActionGuide,
   isAiConfigured,
@@ -30,6 +34,7 @@ import {
   applyImportantRepoFixes,
   parseRepoSlug,
   planImportantRepoFixes,
+  type ProposedRepoFix,
 } from './server/github-autofix.ts';
 import {
   createGitHubPullRequest,
@@ -177,6 +182,27 @@ async function resolveGithubAccessToken(req: AuthenticatedRequest): Promise<stri
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const session = getSessionInfo(sid);
   return session?.accessToken ?? null;
+}
+
+async function resolveGithubWriteAccess(req: AuthenticatedRequest): Promise<{
+  token: string | null;
+  canCreatePullRequests: boolean;
+}> {
+  const uid = req.user?.uid;
+  const tokenInfo = uid
+    ? await getValidGithubAccessToken(uid)
+    : { token: null, canCreatePullRequests: false, state: 'not_connected' as const };
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const cookieSession = getSessionInfo(sid);
+  const token = tokenInfo.token ?? cookieSession?.accessToken ?? null;
+  let canCreatePullRequests = tokenInfo.canCreatePullRequests && Boolean(tokenInfo.token);
+  if (!canCreatePullRequests && cookieSession?.accessToken) {
+    const scopeSet = new Set(cookieSession.scope.split(/[\s,]+/).filter(Boolean));
+    if (scopeSet.has('repo') || scopeSet.has('public_repo')) {
+      canCreatePullRequests = true;
+    }
+  }
+  return { token, canCreatePullRequests };
 }
 
 export function createApp() {
@@ -911,6 +937,381 @@ export function createApp() {
       });
     }
   });
+
+  // =========================================================================
+  // AGENTIC WEBSITE & APPLICATION AUDITOR
+  // =========================================================================
+
+  app.post(
+    '/api/agentic-audit/run',
+    requireFirebaseAuth,
+    aiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const targetType = req.body?.targetType === 'github' ? 'github' : req.body?.targetType === 'website' ? 'website' : null;
+      const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+      const projectName =
+        typeof req.body?.projectName === 'string' && req.body.projectName.trim()
+          ? req.body.projectName.trim().slice(0, 120)
+          : undefined;
+      const authorizedApiPaths = Array.isArray(req.body?.authorizedApiPaths)
+        ? req.body.authorizedApiPaths
+            .filter((p: unknown): p is string => typeof p === 'string')
+            .slice(0, 5)
+        : [];
+
+      if (!targetType || !target) {
+        res.status(400).json({
+          error: 'Valid targetType ("website" | "github") and target are required.',
+        });
+        return;
+      }
+
+      try {
+        if (targetType === 'website') {
+          const audit = await runAgenticWebsiteAudit({
+            target,
+            projectName,
+            authorizedApiPaths,
+          });
+          recordServerAudit(
+            req.user!.uid,
+            'agentic_audit.website',
+            target,
+            audit.connectionVerified ? 'success' : 'error',
+            `${audit.auditId}: ${audit.findings.length} findings (${audit.checksRun} checks)`,
+          );
+          res.json({ audit });
+          return;
+        }
+
+        const autoPrepareFixes = req.body?.autoPrepareFixes !== false;
+        const { token: githubToken, canCreatePullRequests } =
+          await resolveGithubWriteAccess(req);
+        const audit = await runAgenticGithubAudit({
+          target,
+          projectName,
+          githubToken,
+          autoPrepareFixes,
+        });
+        if (audit.githubFixContext) {
+          audit.githubFixContext.canCreatePullRequests = canCreatePullRequests;
+        }
+        recordServerAudit(
+          req.user!.uid,
+          'agentic_audit.github',
+          target,
+          audit.connectionVerified ? 'success' : 'error',
+          `${audit.auditId}: ${audit.findings.length} findings (${audit.checksRun} checks)`,
+        );
+        res.json({ audit });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Agentic audit failed.',
+        });
+      }
+    },
+  );
+
+  // Prepare an AI-verified fix diff for a specific file-level finding discovered by Agentic Auditor
+  app.post(
+    '/api/agentic-audit/github-patch-finding',
+    requireFirebaseAuth,
+    aiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const rawRepo =
+          typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
+        const parsed = parseRepoSlug(rawRepo);
+        const baseBranch = validateBranchName(
+          typeof req.body?.branch === 'string' && req.body.branch.trim()
+            ? req.body.branch.trim()
+            : 'main',
+        );
+        const finding = req.body?.finding as
+          | {
+              ruleKey?: unknown;
+              title?: unknown;
+              severity?: unknown;
+              category?: unknown;
+              affectedLocation?: unknown;
+              plainSummary?: unknown;
+              nextAction?: unknown;
+            }
+          | undefined;
+
+        if (!finding || typeof finding.affectedLocation !== 'string' || typeof finding.ruleKey !== 'string') {
+          res.status(400).json({ error: 'Finding details with affected file location are required.' });
+          return;
+        }
+
+        const loc = finding.affectedLocation.trim();
+        if (loc.startsWith('http://') || loc.startsWith('https://') || loc === parsed.slug) {
+          res.status(400).json({
+            error: 'Only file-specific findings can generate a single-file code patch.',
+          });
+          return;
+        }
+
+        const lineMatch = loc.match(/^(.*):(\d+)$/);
+        const rawPath = lineMatch ? lineMatch[1] : loc;
+        const lineNumber = lineMatch ? Number(lineMatch[2]) : 1;
+        const filePath = validateRepoFilePath(rawPath);
+
+        const token = await resolveGithubAccessToken(req);
+        const fetched = await fetchSingleRepoFile(
+          parsed.owner,
+          parsed.repo,
+          filePath,
+          baseBranch,
+          token ?? undefined,
+        );
+        if (!fetched.content) {
+          res.status(400).json({ error: `Could not read ${filePath} from ${parsed.slug}.` });
+          return;
+        }
+
+        const suffixToken = `_${filePath}`;
+        const rawRuleKey = finding.ruleKey.trim();
+        const derivedRuleId = rawRuleKey.endsWith(suffixToken)
+          ? rawRuleKey.slice(0, rawRuleKey.length - suffixToken.length)
+          : rawRuleKey.split('_')[0] || rawRuleKey;
+
+        const severityVal =
+          finding.severity === 'critical' ||
+          finding.severity === 'high' ||
+          finding.severity === 'medium' ||
+          finding.severity === 'low'
+            ? finding.severity
+            : 'medium';
+
+        const legacyCategory = 'secret' as const;
+
+        const legacyFinding: LegacyDetectedFinding = {
+          ruleId: derivedRuleId,
+          category: legacyCategory,
+          severity: severityVal,
+          title: typeof finding.title === 'string' ? finding.title.slice(0, 200) : derivedRuleId,
+          cwe: 'CWE-Other',
+          filePath,
+          lineNumber: Number.isFinite(lineNumber) && lineNumber > 0 ? lineNumber : 1,
+          snippet: '',
+          description:
+            typeof finding.plainSummary === 'string' ? finding.plainSummary.slice(0, 1000) : '',
+          remediation:
+            typeof finding.nextAction === 'string' ? finding.nextAction.slice(0, 1000) : '',
+        };
+
+        const patchResult = await generateFindingPatchWithAi({
+          finding: legacyFinding,
+          fileContent: fetched.content,
+        });
+
+        const verification = verifyPatchDeterministic({
+          filePath,
+          originalCode: fetched.content,
+          patchedCode: patchResult.patchedCode,
+          targetRuleId: derivedRuleId,
+        });
+
+        const fixId = `fix_ai_${crypto
+          .createHash('sha1')
+          .update(`${filePath}:${rawRuleKey}`)
+          .digest('hex')
+          .slice(0, 10)}`;
+
+        const proposedFix: ProposedRepoFix = {
+          id: fixId,
+          ruleKey: rawRuleKey,
+          title: legacyFinding.title,
+          severity: severityVal,
+          filePath,
+          action: 'update',
+          summary:
+            patchResult.explanation ||
+            legacyFinding.remediation ||
+            `Verified code fix for ${filePath}`,
+          beforePreview: fetched.content.slice(0, 600),
+          afterPreview: (patchResult.unifiedDiff || patchResult.patchedCode).slice(0, 800),
+          updatedContent: patchResult.patchedCode,
+        };
+
+        recordServerAudit(
+          req.user!.uid,
+          'agentic_audit.patch_finding',
+          `${parsed.slug}:${filePath}`,
+          verification.passed ? 'success' : 'error',
+          `Prepared verified fix for ${derivedRuleId}`,
+        );
+
+        res.json({
+          proposedFix,
+          verification,
+          unifiedDiff: patchResult.unifiedDiff,
+          regressionRisks: patchResult.regressionRisks,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Unable to prepare code fix for this finding.',
+        });
+      }
+    },
+  );
+
+  // Directly apply human-approved fixes from Agentic Auditor onto GitHub (branch + PR)
+  app.post(
+    '/api/agentic-audit/github-apply-fixes',
+    requireFirebaseAuth,
+    apiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const rawRepo =
+        typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
+      const humanApproved = req.body?.humanApproved === true;
+
+      let parsed: { owner: string; repo: string; slug: string };
+      let baseBranch: string;
+      try {
+        parsed = parseRepoSlug(rawRepo);
+        baseBranch = validateBranchName(
+          typeof req.body?.baseBranch === 'string' && req.body.baseBranch.trim()
+            ? req.body.baseBranch.trim()
+            : 'main',
+        );
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid repository or branch.',
+        });
+        return;
+      }
+
+      if (!humanApproved) {
+        res.status(400).json({
+          error:
+            'Explicit human approval is required before HACKERA pushes fixes or opens a Pull Request on GitHub.',
+        });
+        return;
+      }
+
+      const rawFixes = Array.isArray(req.body?.fixes) ? req.body.fixes : [];
+      if (rawFixes.length === 0 || rawFixes.length > 15) {
+        res.status(400).json({
+          error: 'Select between 1 and 15 reviewed fixes to apply.',
+        });
+        return;
+      }
+
+      const sanitizedFixes: ProposedRepoFix[] = [];
+      try {
+        for (const item of rawFixes) {
+          if (!item || typeof item !== 'object') {
+            throw new Error('Malformed fix entry.');
+          }
+          const rec = item as Record<string, unknown>;
+          const filePath = validateRepoFilePath(String(rec['filePath'] || ''));
+          const updatedContent =
+            typeof rec['updatedContent'] === 'string' ? rec['updatedContent'] : '';
+          if (!updatedContent || updatedContent.length > 400_000) {
+            throw new Error(`Invalid updated content length for ${filePath}.`);
+          }
+          if (filePath.endsWith('package.json')) {
+            JSON.parse(updatedContent);
+          }
+          const sev = rec['severity'];
+          const normalizedSeverity: ProposedRepoFix['severity'] =
+            sev === 'critical' || sev === 'high' || sev === 'medium' || sev === 'low'
+              ? sev
+              : 'medium';
+
+          sanitizedFixes.push({
+            id: typeof rec['id'] === 'string' ? rec['id'].slice(0, 120) : `fix_${filePath}`,
+            ruleKey:
+              typeof rec['ruleKey'] === 'string'
+                ? rec['ruleKey'].slice(0, 200)
+                : 'agentic_fix',
+            title:
+              typeof rec['title'] === 'string' && rec['title'].trim()
+                ? rec['title'].trim().slice(0, 200)
+                : `Apply fix to ${filePath}`,
+            severity: normalizedSeverity,
+            filePath,
+            action: rec['action'] === 'create' ? 'create' : 'update',
+            summary:
+              typeof rec['summary'] === 'string'
+                ? rec['summary'].slice(0, 800)
+                : `Security remediation applied by HACKERA Agentic Auditor to ${filePath}.`,
+            beforePreview: '',
+            afterPreview: '',
+            updatedContent,
+          });
+        }
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid fix payload.',
+        });
+        return;
+      }
+
+      const { token, canCreatePullRequests } = await resolveGithubWriteAccess(req);
+      if (!token) {
+        res.status(401).json({
+          error: 'Connect your GitHub account in Integrations before applying fixes to GitHub.',
+        });
+        return;
+      }
+      if (!canCreatePullRequests) {
+        res.status(403).json({
+          error:
+            'Your GitHub connection is read-only. Re-authorize with Full Access (Contents & Pull requests) in Integrations to push fixes.',
+        });
+        return;
+      }
+
+      try {
+        const result = await applyImportantRepoFixes({
+          token,
+          slug: parsed.slug,
+          defaultBranch: baseBranch,
+          fixes: sanitizedFixes,
+        });
+
+        const summary = `Agentic Auditor opened Pull Request #${result.prNumber} on ${parsed.slug} with ${result.appliedFixes.length} verified fix${result.appliedFixes.length === 1 ? '' : 'es'} (never auto-merged).`;
+
+        recordServerAudit(
+          req.user!.uid,
+          'agentic_audit.github_pr',
+          `${parsed.slug}#${result.prNumber}`,
+          'success',
+          `${result.appliedFixes.length} fix(es) on branch ${result.fixBranch}`,
+        );
+
+        res.json({
+          repoFullName: parsed.slug,
+          baseBranch,
+          fixBranch: result.fixBranch,
+          prNumber: result.prNumber,
+          prUrl: result.prUrl,
+          appliedFixes: result.appliedFixes,
+          summary,
+        });
+      } catch (err) {
+        recordServerAudit(
+          req.user!.uid,
+          'agentic_audit.github_pr',
+          parsed.slug,
+          'error',
+          err instanceof Error ? err.message : 'Direct GitHub fix failed',
+        );
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Unable to push fixes and create Pull Request on GitHub.',
+        });
+      }
+    },
+  );
 
   // =========================================================================
   // AI SECURITY ADVISOR & AI ACTION GUIDE ("What to do & How to do it")

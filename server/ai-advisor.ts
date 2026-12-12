@@ -5,8 +5,53 @@ import type { DetectedFinding } from './scanner.ts';
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env['GEMINI_API_KEY']?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
 }
+
+let geminiCooldownUntil = 0;
+let lastCooldownWarnAt = 0;
+
+export function isGeminiQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('"code":429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('quota') ||
+    msg.includes('429')
+  );
+}
+
+export function isGeminiInCooldown(): boolean {
+  return Date.now() < geminiCooldownUntil;
+}
+
+export function markGeminiCooldown(err?: unknown): void {
+  const defaultMs = 30 * 60_000;
+  let durationMs = defaultMs;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const retryMatch = msg.match(/"retryDelay"\s*:\s*"(\d+)s"/);
+  if (retryMatch) {
+    const parsedSec = Number(retryMatch[1]);
+    if (Number.isFinite(parsedSec) && parsedSec > 0) {
+      durationMs = Math.min(Math.max(parsedSec * 1000, 60_000), 60 * 60_000);
+    }
+  }
+  geminiCooldownUntil = Math.max(geminiCooldownUntil, Date.now() + durationMs);
+  if (Date.now() - lastCooldownWarnAt > 5 * 60_000) {
+    lastCooldownWarnAt = Date.now();
+    console.warn('Gemini rate/quota limit reached; using deterministic HACKERA advisor fallback during cooldown.');
+  }
+}
+
+interface CachedGuideEntry {
+  expiresAt: number;
+  result: WorkspaceGuideResult;
+}
+const guideCache = new Map<string, CachedGuideEntry>();
 
 export function isAiConfigured(): boolean {
   return getGeminiClient() !== null;
@@ -44,7 +89,7 @@ export async function explainFindingInPlainEnglish(finding: {
   recommendedSnippet: string;
 }> {
   const ai = getGeminiClient();
-  if (!ai) {
+  if (!ai || isGeminiInCooldown()) {
     return {
       aiAvailable: false,
       plainExplanation: finding.plainSummary,
@@ -107,7 +152,11 @@ export async function explainFindingInPlainEnglish(finding: {
       recommendedSnippet: parsed.recommendedSnippet || finding.fixSnippet || '',
     };
   } catch (error) {
-    console.error('Gemini plain-English explanation failed:', error);
+    if (isGeminiQuotaError(error)) {
+      markGeminiCooldown(error);
+    } else {
+      console.warn('Gemini plain-English explanation fallback activated.');
+    }
     return {
       aiAvailable: false,
       plainExplanation: finding.plainSummary,
@@ -124,7 +173,7 @@ export async function summarizeAssessmentPlainly(
 ): Promise<{ summary: string | null }> {
   if (findings.length === 0) return { summary: null };
   const ai = getGeminiClient();
-  if (!ai) return { summary: null };
+  if (!ai || isGeminiInCooldown()) return { summary: null };
 
   try {
     const brief = findings
@@ -146,13 +195,17 @@ export async function summarizeAssessmentPlainly(
     });
 
     return { summary: response.text?.trim() || null };
-  } catch {
+  } catch (error) {
+    if (isGeminiQuotaError(error)) {
+      markGeminiCooldown(error);
+    }
     return { summary: null };
   }
 }
 
 export type GuideTargetTab =
   | 'overview'
+  | 'agentic_auditor'
   | 'projects'
   | 'findings'
   | 'integrations'
@@ -329,8 +382,33 @@ export async function generateWorkspaceActionGuide(
 ): Promise<WorkspaceGuideResult> {
   const fallback = buildDeterministicGuide(input);
   const ai = getGeminiClient();
-  if (!ai) {
+  if (!ai || isGeminiInCooldown()) {
+    if (input.question && isGeminiInCooldown()) {
+      return {
+        ...fallback,
+        directAnswer:
+          'Gemini free-tier daily quota limit is currently reached — showing live deterministic step-by-step guidance based on your workspace state.',
+      };
+    }
     return fallback;
+  }
+
+  const cacheKey = [
+    input.projectsCount,
+    input.githubConnected ? '1' : '0',
+    input.canCreatePullRequests ? '1' : '0',
+    input.openFindings
+      .slice(0, 6)
+      .map((f) => `${f.severity}:${f.title}`)
+      .join(','),
+    input.verifiedFixesCount,
+    input.guardEventsCount,
+    (input.question ?? '').trim().toLowerCase(),
+  ].join('|');
+
+  const cached = guideCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.result;
   }
 
   try {
@@ -359,7 +437,7 @@ export async function generateWorkspaceActionGuide(
       contents: `Guide this user clearly on WHAT to do next and HOW to do it step-by-step inside HACKERA based ONLY on their real workspace state:\n\n${contextSummary}`,
       config: {
         systemInstruction:
-          'You are the HACKERA AI Guide. Tell the user clearly WHAT to do and HOW to do it step-by-step inside the HACKERA tabs (overview, projects, findings, integrations, action_center, protect, activity, profile). Never invent scores, fake vulnerabilities, or tabs that do not exist. Keep steps crisp, practical, and easy for beginners.',
+          'You are the HACKERA AI Guide. Tell the user clearly WHAT to do and HOW to do it step-by-step inside the HACKERA tabs (overview, agentic_auditor, projects, findings, integrations, action_center, protect, activity, profile). Never invent scores, fake vulnerabilities, or tabs that do not exist. Keep steps crisp, practical, and easy for beginners.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -403,6 +481,7 @@ export async function generateWorkspaceActionGuide(
 
     const validTabs = new Set<GuideTargetTab>([
       'overview',
+      'agentic_auditor',
       'projects',
       'findings',
       'integrations',
@@ -427,14 +506,29 @@ export async function generateWorkspaceActionGuide(
         steps: (item.steps ?? []).slice(0, 5).map(String),
       }));
 
-    return {
+    const finalResult: WorkspaceGuideResult = {
       aiAvailable: true,
       headline: parsed.headline || fallback.headline,
       directAnswer: parsed.directAnswer || null,
       whatToDoNext: normalizedSteps.length > 0 ? normalizedSteps : fallback.whatToDoNext,
     };
+    guideCache.set(cacheKey, {
+      expiresAt: Date.now() + 10 * 60_000,
+      result: finalResult,
+    });
+    return finalResult;
   } catch (err) {
-    console.error('Gemini workspace guide failed:', err);
+    if (isGeminiQuotaError(err)) {
+      markGeminiCooldown(err);
+      return input.question
+        ? {
+            ...fallback,
+            directAnswer:
+              'Gemini free-tier daily quota limit was reached — showing live deterministic step-by-step guidance based on your workspace state.',
+          }
+        : fallback;
+    }
+    console.warn('Gemini workspace guide fallback activated.');
     return fallback;
   }
 }

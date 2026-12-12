@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Bot, RefreshCw, Send, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
@@ -25,6 +25,8 @@ const PRIORITY_BADGES: Record<'now' | 'next' | 'optional', string> = {
   optional: 'bg-[var(--surface-secondary)] text-[var(--text-secondary)] border-[var(--border)]',
 };
 
+const GUIDE_CACHE_KEY = 'hackera_ai_guide_cache_v1';
+
 export function AiGuidePanel({
   projectsCount,
   githubConnected,
@@ -40,9 +42,58 @@ export function AiGuidePanel({
   const [loading, setLoading] = useState(false);
   const [question, setQuestion] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const lastFetchedSignatureRef = useRef<string | null>(null);
+
+  const openFindingsKey = useMemo(
+    () =>
+      openFindings
+        .slice(0, 6)
+        .map((f) => `${f.severity}:${f.title}`)
+        .join('|'),
+    [openFindings],
+  );
+
+  const workspaceSignature = useMemo(
+    () =>
+      `${projectsCount}:${githubConnected ? 1 : 0}:${canCreatePullRequests ? 1 : 0}:${verifiedFixesCount}:${guardEventsCount}:${openFindingsKey}`,
+    [
+      projectsCount,
+      githubConnected,
+      canCreatePullRequests,
+      verifiedFixesCount,
+      guardEventsCount,
+      openFindingsKey,
+    ],
+  );
 
   const fetchGuide = useCallback(
-    async (customQuestion?: string) => {
+    async (customQuestion?: string, forceRefresh = false) => {
+      const trimmedQ = customQuestion?.trim();
+      if (!trimmedQ && !forceRefresh) {
+        try {
+          const rawCached = sessionStorage.getItem(GUIDE_CACHE_KEY);
+          if (rawCached) {
+            const parsed = JSON.parse(rawCached) as {
+              signature?: string;
+              savedAt?: number;
+              result?: WorkspaceGuideResult;
+            };
+            if (
+              parsed.signature === workspaceSignature &&
+              parsed.result &&
+              typeof parsed.savedAt === 'number' &&
+              Date.now() - parsed.savedAt < 10 * 60_000
+            ) {
+              setGuide(parsed.result);
+              lastFetchedSignatureRef.current = workspaceSignature;
+              return;
+            }
+          }
+        } catch {
+          // ignore storage cache errors
+        }
+      }
+
       setLoading(true);
       setError(null);
       try {
@@ -63,10 +114,25 @@ export function AiGuidePanel({
             verifiedFixesCount,
             guardEventsCount,
             activeTab,
-            question: customQuestion?.trim() || undefined,
+            question: trimmedQ || undefined,
           }),
         });
         setGuide(res);
+        if (!trimmedQ) {
+          lastFetchedSignatureRef.current = workspaceSignature;
+          try {
+            sessionStorage.setItem(
+              GUIDE_CACHE_KEY,
+              JSON.stringify({
+                signature: workspaceSignature,
+                savedAt: Date.now(),
+                result: res,
+              }),
+            );
+          } catch {
+            // ignore storage quota
+          }
+        }
       } catch (err: unknown) {
         setError(
           err instanceof Error ? err.message : 'Unable to load AI guidance.',
@@ -75,26 +141,19 @@ export function AiGuidePanel({
         setLoading(false);
       }
     },
-    [
-      projectsCount,
-      githubConnected,
-      githubAccountLogin,
-      canCreatePullRequests,
-      openFindings,
-      verifiedFixesCount,
-      guardEventsCount,
-      activeTab,
-    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workspaceSignature],
   );
 
   useEffect(() => {
+    if (lastFetchedSignatureRef.current === workspaceSignature) return;
     fetchGuide();
-  }, [fetchGuide]);
+  }, [workspaceSignature, fetchGuide]);
 
   const handleAsk = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!question.trim()) return;
-    await fetchGuide(question);
+    await fetchGuide(question, true);
     setQuestion('');
   };
 
@@ -124,7 +183,7 @@ export function AiGuidePanel({
 
         <button
           type="button"
-          onClick={() => fetchGuide()}
+          onClick={() => fetchGuide(undefined, true)}
           disabled={loading}
           className="glass-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
         >
