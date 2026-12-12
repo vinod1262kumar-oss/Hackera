@@ -1,0 +1,6 @@
+{
+  "name": "HACKERA",
+  "description": "AI-powered development and cybersecurity platform for source-code auditing, vulnerability detection, automated patch verification, and GitHub pull request remediation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

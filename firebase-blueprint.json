@@ -1,0 +1,165 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated HACKERA user workspace profile and security preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "githubConnected": { "type": "boolean" },
+        "githubLogin": { "type": "string", "maxLength": 80 },
+        "autoScanOnConnect": { "type": "boolean" },
+        "requireHumanApprovalForPr": { "type": "boolean" },
+        "strictDeploymentGate": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "githubConnected", "autoScanOnConnect", "requireHumanApprovalForPr", "strictDeploymentGate", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Connected GitHub repository or code workspace monitored by HACKERA.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "repoFullName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceType": { "type": "string", "enum": ["github", "workspace"] },
+        "defaultBranch": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "language": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "visibility": { "type": "string", "enum": ["public", "private", "local"] },
+        "lastScanId": { "type": "string", "maxLength": 128 },
+        "openCriticalCount": { "type": "integer" },
+        "openHighCount": { "type": "integer" },
+        "openMediumCount": { "type": "integer" },
+        "openLowCount": { "type": "integer" },
+        "deploymentSafe": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "repoFullName", "sourceType", "defaultBranch", "language", "visibility", "openCriticalCount", "openHighCount", "openMediumCount", "openLowCount", "deploymentSafe", "createdAt", "updatedAt"]
+    },
+    "Scan": {
+      "title": "Scan",
+      "description": "Immutable security, secret, permission, and dependency scan execution record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "branch": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["completed", "failed"] },
+        "filesAnalyzed": { "type": "integer" },
+        "linesAnalyzed": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "criticalCount": { "type": "integer" },
+        "highCount": { "type": "integer" },
+        "mediumCount": { "type": "integer" },
+        "lowCount": { "type": "integer" },
+        "secretCount": { "type": "integer" },
+        "dependencyVulnCount": { "type": "integer" },
+        "deploymentGatePassed": { "type": "boolean" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "aiAnalysisIncluded": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "projectId", "projectName", "branch", "status", "filesAnalyzed", "linesAnalyzed", "durationMs", "criticalCount", "highCount", "mediumCount", "lowCount", "secretCount", "dependencyVulnCount", "deploymentGatePassed", "summary", "aiAnalysisIncluded", "createdAt"]
+    },
+    "Finding": {
+      "title": "Finding",
+      "description": "Detected vulnerability, exposed secret, permission issue, or dependency risk with AI patch lifecycle.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scanId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["vulnerability", "secret", "permission", "dependency", "code_quality"] },
+        "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "ruleId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "cwe": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "filePath": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "lineNumber": { "type": "integer" },
+        "snippet": { "type": "string", "maxLength": 1000 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "remediation": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["open", "patch_ready", "approved", "pr_opened", "resolved", "dismissed"] },
+        "aiExplanation": { "type": "string", "maxLength": 4000 },
+        "suggestedPatch": { "type": "string", "maxLength": 8000 },
+        "patchedCode": { "type": "string", "maxLength": 12000 },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "passed", "failed"] },
+        "verificationNotes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "projectId", "scanId", "category", "severity", "title", "ruleId", "cwe", "filePath", "lineNumber", "snippet", "description", "remediation", "status", "createdAt", "updatedAt"]
+    },
+    "PullRequestRecord": {
+      "title": "PullRequestRecord",
+      "description": "Human-approved remediation pull request created against a repository.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "findingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "repoFullName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "branchName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "baseBranch": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "prNumber": { "type": "integer" },
+        "prUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "humanApprovedBy": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "verificationPassed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["open", "merged", "closed", "draft"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "projectId", "findingId", "repoFullName", "branchName", "baseBranch", "title", "body", "prNumber", "prUrl", "humanApprovedBy", "verificationPassed", "status", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security audit log entry for user and system operations.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "targetType": { "type": "string", "enum": ["auth", "project", "scan", "finding", "patch", "pr", "settings"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "outcome": { "type": "string", "enum": ["success", "denied", "error"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "action", "targetType", "targetId", "details", "outcome", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user workspace settings and profile."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Monitored GitHub repositories and code workspaces."
+    },
+    "/scans/{scanId}": {
+      "schema": { "$ref": "#/entities/Scan" },
+      "description": "Immutable security scan history records."
+    },
+    "/findings/{findingId}": {
+      "schema": { "$ref": "#/entities/Finding" },
+      "description": "Vulnerability, secret, permission, and dependency findings."
+    },
+    "/pullRequests/{prId}": {
+      "schema": { "$ref": "#/entities/PullRequestRecord" },
+      "description": "Human-approved remediation pull request records."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable security audit trail entries."
+    }
+  }
+}
