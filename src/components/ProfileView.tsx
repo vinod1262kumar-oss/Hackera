@@ -59,19 +59,9 @@ export function ProfileView({ stats }: ProfileViewProps) {
   };
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h2 className="font-display text-xl font-semibold text-[var(--text-primary)]">
-          Account & Security Profile
-        </h2>
-        <p className="mt-1 text-sm text-[var(--text-secondary)]">
-          Your workspace identity and preferences are stored under your verified
-          Google account.
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-        <div className="glass-card rounded-2xl p-6 lg:col-span-4 space-y-5">
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <div className="glass-card min-w-0 rounded-xl p-4 sm:p-5 lg:col-span-4 space-y-4">
           <div className="flex items-center gap-4">
             {profile.photoUrl ? (
               <img
@@ -156,7 +146,7 @@ export function ProfileView({ stats }: ProfileViewProps) {
           <button
             type="button"
             onClick={signOut}
-            className="glass-btn-secondary flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-medium cursor-pointer"
+            className="glass-btn-secondary flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-medium cursor-pointer"
           >
             <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Sign out of HACKERA</span>
@@ -165,12 +155,12 @@ export function ProfileView({ stats }: ProfileViewProps) {
 
         <form
           onSubmit={handleSave}
-          className="glass-card rounded-2xl p-6 lg:col-span-8 space-y-5"
+          className="glass-card min-w-0 rounded-xl p-4 sm:p-5 lg:col-span-8 space-y-4"
         >
-          <div className="border-b border-[var(--border)] pb-4">
-            <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
+          <div className="border-b border-[var(--border)] pb-3.5">
+            <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
               Profile & Guidance Preferences
-            </h3>
+            </h2>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
               Customize how HACKERA addresses your team and tailors code fixes
               to your stack.
@@ -278,7 +268,7 @@ export function ProfileView({ stats }: ProfileViewProps) {
             </div>
           )}
 
-          <div className="flex items-center justify-between border-t border-[var(--border)] pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] pt-4">
             <span className="inline-flex items-center gap-1.5 text-xs text-[var(--success)]">
               {savedMsg && (
                 <>
@@ -290,7 +280,7 @@ export function ProfileView({ stats }: ProfileViewProps) {
             <button
               type="submit"
               disabled={saving}
-              className="glass-btn-primary rounded-lg px-5 py-2 text-sm font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              className="glass-btn-primary min-h-[40px] w-full sm:w-auto rounded-lg px-5 py-2 text-sm font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
             >
               {saving ? 'Saving…' : 'Save profile'}
             </button>

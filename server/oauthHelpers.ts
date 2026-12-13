@@ -32,21 +32,95 @@ const sessions = (globalStore.__oauthSessions ??= new Map());
 export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'oauth_session';
 
+const SAFE_PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?$/i;
+
+function firstHeaderValue(val: string | string[] | undefined): string {
+  if (Array.isArray(val)) return (val[0] || '').split(',')[0].trim();
+  if (typeof val === 'string') return val.split(',')[0].trim();
+  return '';
+}
+
+function isLoopbackHost(host: string): boolean {
+  const hostname = host.split(':')[0].toLowerCase();
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
+}
+
 export function getAppUrl(): string {
   const raw = process.env['APP_URL'] || 'http://localhost:3000';
   return raw.replace(/\/+$/, '');
+}
+
+export function resolveRequestAppUrl(req?: {
+  headers?: Record<string, string | string[] | undefined>;
+  protocol?: string;
+  secure?: boolean;
+}): string {
+  if (!req?.headers) {
+    return getAppUrl();
+  }
+
+  const forwardedHost = firstHeaderValue(req.headers['x-forwarded-host']);
+  const directHost = firstHeaderValue(req.headers['host']);
+  const candidateHost = forwardedHost || directHost;
+
+  if (!candidateHost || isLoopbackHost(candidateHost) || !SAFE_PUBLIC_HOST_RE.test(candidateHost)) {
+    return getAppUrl();
+  }
+
+  const forwardedProto = firstHeaderValue(req.headers['x-forwarded-proto']).toLowerCase();
+  const proto =
+    forwardedProto === 'https' || forwardedProto === 'http'
+      ? forwardedProto
+      : req.secure || req.protocol === 'https'
+        ? 'https'
+        : '';
+
+  if (proto !== 'https') {
+    return getAppUrl();
+  }
+
+  return `https://${candidateHost}`.replace(/\/+$/, '');
 }
 
 export function getExpectedOrigin(): string {
   return new URL(getAppUrl()).origin;
 }
 
-export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
-  return Boolean(originHeader && originHeader === getExpectedOrigin());
+export function isAllowedRequestOrigin(
+  originHeader: string | undefined,
+  req?: {
+    headers?: Record<string, string | string[] | undefined>;
+    protocol?: string;
+    secure?: boolean;
+  },
+): boolean {
+  if (!originHeader) return false;
+  if (originHeader === getExpectedOrigin()) return true;
+  if (req) {
+    try {
+      const requestOrigin = new URL(resolveRequestAppUrl(req)).origin;
+      if (originHeader === requestOrigin) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
-export function getRedirectUri(callbackPath = '/auth/callback'): string {
-  return `${getAppUrl()}${callbackPath}`;
+export function getRedirectUri(
+  callbackPath = '/auth/callback',
+  req?: {
+    headers?: Record<string, string | string[] | undefined>;
+    protocol?: string;
+    secure?: boolean;
+  },
+): string {
+  return `${resolveRequestAppUrl(req)}${callbackPath}`;
 }
 
 function sha256Hex(value: string): string {

@@ -3,68 +3,67 @@ import {
   ArrowRight,
   CheckCircle2,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 const WORKFLOW_STEPS = [
   {
-    step: '01 Connect',
-    title: 'Connect a website, GitHub repository, or configuration',
+    step: '01 · Connect',
+    title: 'Add a website, GitHub repository, or config',
     detail:
-      'Add any live URL, GitHub repository, or paste config/code. HACKERA verifies connection details before any check begins.',
+      'HACKERA verifies target connectivity and permissions before running any check.',
   },
   {
-    step: '02 Understand & Ask AI',
-    title: 'Plain-English guidance telling you what to do and how',
+    step: '02 · Understand',
+    title: 'Review evidence and plain-English fix steps',
     detail:
-      'Every vulnerability comes with observed evidence, business impact, and an AI Guide explaining step-by-step how to fix it.',
+      'Every finding cites observed headers, advisories, or source lines with clear next actions.',
   },
   {
-    step: '03 Approve & Verify',
-    title: 'Human-approved GitHub PRs and live re-verification',
+    step: '03 · Approve',
+    title: 'Open human-approved GitHub Pull Requests',
     detail:
-      'Preview exact diffs, approve Pull Requests on GitHub, and re-check live targets to confirm issues are genuinely gone.',
+      'Inspect exact code diffs, approve Pull Requests manually, and re-verify fixes live.',
   },
   {
-    step: '04 Protect',
-    title: 'Runtime protection for APIs and AI endpoints',
+    step: '04 · Protect',
+    title: 'Enforce runtime guardrails on APIs and AI',
     detail:
-      'Issue live guard keys, block prompt injection, redact PII, stop secret leaks, and log real guard decisions.',
+      'Issue guard keys to block prompt injection, redact PII, and stop secret leaks.',
   },
 ];
 
 const CHECK_SURFACES = [
   {
-    label: 'Live Website & API Inspection',
+    label: 'Website & API Checks',
     items: [
-      'HTTPS & TLS certificate enforcement',
-      'CSP, HSTS, X-Frame-Options & header posture',
-      'CORS origin misconfigurations',
-      'Session cookie Secure & HttpOnly flags',
+      'HTTPS & TLS enforcement',
+      'CSP, HSTS & security headers',
+      'CORS origin configuration',
+      'Cookie Secure & HttpOnly flags',
     ],
   },
   {
-    label: 'Repository & Supply Chain',
+    label: 'Repository & Dependencies',
     items: [
-      'Tracked .env, keys & missing .gitignore rules',
+      'Tracked .env files & missing .gitignore rules',
       'Exposed API keys, tokens & private keys',
-      'Live OSV.dev advisory lookup on dependencies',
-      'SQL concatenation, XSS & shell execution patterns',
+      'Live OSV.dev vulnerability lookup',
+      'Injection & unsafe shell execution patterns',
     ],
   },
   {
-    label: 'API & AI Runtime Protection',
+    label: 'Runtime Guardrails',
     items: [
-      'Prompt-injection pattern detection',
-      'Automatic email & phone PII redaction',
-      'Secret & token leakage blocking',
-      'Payload size, rate-limit & origin enforcement',
+      'Prompt-injection blocking',
+      'Email & phone PII redaction',
+      'Secret leakage prevention',
+      'Payload size, rate-limit & origin checks',
     ],
   },
 ];
 
-export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
+export function LandingView(_props: { onOpen404?: () => void }) {
   const { signInWithGoogle, authError, clearAuthError } = useAuth();
   const [signingIn, setSigningIn] = useState(false);
 
@@ -80,14 +79,13 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
 
   return (
     <div className="min-h-screen ambient-canvas text-[var(--text-primary)]">
-      {/* Header: 3 clear zones — brand, section links, Get started CTA */}
       <header className="sticky top-0 z-30 border-b border-[var(--border)] glass-nav">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-6 py-4">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
           <a
             href="#top"
-            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[var(--text-primary)] shrink-0"
+            className="flex items-center gap-2 text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
-            <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--sea-green)]/35 bg-[var(--sea-green-soft)] text-[var(--sea-green-deep)]">
+            <span className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--olive-soft)] text-[var(--olive-deep)]">
               <ShieldCheck className="h-4 w-4" aria-hidden="true" />
             </span>
             <span className="font-display">HACKERA</span>
@@ -101,30 +99,30 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
               href="#workflow"
               className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap"
             >
-              How it works
+              Workflow
             </a>
             <a
               href="#checks"
               className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap"
             >
-              Real checks
+              Checks
             </a>
             <a
               href="#protection"
               className="hover:text-[var(--text-primary)] transition-colors whitespace-nowrap"
             >
-              AI & API Guard
+              Control
             </a>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center shrink-0">
             <button
               type="button"
               onClick={handleSignIn}
               disabled={signingIn}
-              className="glass-btn-primary inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              className="glass-btn-primary inline-flex min-h-[36px] items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer sm:text-sm sm:px-4"
             >
-              <span>{signingIn ? 'Opening Google…' : 'Get started'}</span>
+              <span>{signingIn ? 'Opening…' : 'Sign in'}</span>
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
@@ -133,12 +131,12 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
 
       <main id="top">
         {authError && (
-          <div className="mx-auto max-w-6xl px-6 pt-6">
+          <div className="mx-auto max-w-6xl px-4 pt-4 sm:px-6">
             <div
               role="alert"
-              className="flex items-center justify-between gap-4 rounded-xl border border-[var(--danger)]/35 bg-[var(--surface)] px-4 py-3 text-sm text-[var(--danger)] shadow-sm"
+              className="flex items-center justify-between gap-3 rounded-lg border border-[var(--danger)]/35 bg-[var(--surface)] px-4 py-3 text-xs text-[var(--danger)] sm:text-sm"
             >
-              <span>{authError}</span>
+              <span className="min-w-0 break-words">{authError}</span>
               <button
                 type="button"
                 onClick={clearAuthError}
@@ -151,57 +149,55 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
         )}
 
         {/* Hero Section */}
-        <section className="mx-auto max-w-6xl px-6 pt-14 pb-20 lg:pt-20 lg:pb-24">
-          <div className="grid grid-cols-1 gap-12 lg:grid-cols-12 lg:items-center">
-            <div className="lg:col-span-7">
-              <div className="inline-flex items-center gap-2 rounded-lg border border-[var(--sea-green)]/25 bg-[var(--sea-green-soft)]/70 px-3 py-1 text-xs font-semibold text-[var(--sea-green-deep)]">
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Guided Cybersecurity & GitHub Auto-Fix Workspace</span>
-              </div>
-              <h1 className="mt-5 font-display text-4xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-5xl text-balance leading-[1.08]">
-                Understand every security risk. Fix what matters most.
-              </h1>
-              <p className="mt-5 max-w-xl text-base leading-relaxed text-[var(--text-secondary)]">
-                HACKERA connects to your websites, GitHub repositories, and
-                AI endpoints, finds real risks backed by observed evidence,
-                tells you step-by-step what to do next, and opens human-approved
-                fix Pull Requests.
+        <section className="mx-auto max-w-6xl px-4 py-10 sm:px-6 sm:py-14 lg:py-16">
+          <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-center lg:gap-10">
+            <div className="lg:col-span-7 min-w-0">
+              <p className="text-xs font-semibold tracking-wide text-[var(--olive-dark)]">
+                Security Auditing &amp; GitHub Remediation
               </p>
-              <div className="mt-8 flex flex-wrap items-center gap-4">
+              <h1 className="mt-2 font-display text-2xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-4xl text-balance leading-[1.14]">
+                Inspect real security risks. Approve fixes with confidence.
+              </h1>
+              <p className="mt-3 max-w-xl text-sm leading-relaxed text-[var(--text-secondary)] sm:text-base">
+                Audit live websites, connected GitHub repositories, and AI
+                endpoints using verified checks, step-by-step guidance, and
+                human-approved Pull Requests.
+              </p>
+              <div className="mt-6 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
                 <button
                   type="button"
                   onClick={handleSignIn}
                   disabled={signingIn}
-                  className="glass-btn-primary inline-flex items-center gap-2.5 rounded-lg px-5 py-3 text-sm font-semibold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="glass-btn-primary inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer sm:w-auto"
                 >
                   <span>
-                    {signingIn ? 'Signing in…' : 'Get started with Google'}
+                    {signingIn ? 'Signing in…' : 'Continue with Google'}
                   </span>
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
                 <a
                   href="#workflow"
-                  className="glass-btn-secondary inline-flex items-center rounded-lg px-5 py-3 text-sm font-medium whitespace-nowrap shrink-0"
+                  className="glass-btn-secondary inline-flex min-h-[44px] w-full items-center justify-center rounded-lg px-5 py-2.5 text-sm font-medium whitespace-nowrap sm:w-auto"
                 >
                   See how it works
                 </a>
               </div>
-              <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-[var(--text-secondary)]">
-                <span>Real HTTP, GitHub & OSV.dev checks</span>
+              <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--text-muted)]">
+                <span>HTTP &amp; OSV.dev checks</span>
                 <span aria-hidden="true">·</span>
-                <span>AI step-by-step action guide</span>
+                <span>Guided fix steps</span>
                 <span aria-hidden="true">·</span>
-                <span>Human-approved GitHub PRs</span>
+                <span>Human-approved PRs</span>
               </div>
             </div>
 
             <div className="lg:col-span-5">
-              <div className="glass-card relative h-full min-h-[290px] overflow-hidden rounded-2xl p-2">
+              <div className="glass-card overflow-hidden rounded-xl p-1.5">
                 <img
                   src="/src/assets/images/hackera_hero_prism.jpg"
-                  alt="Clean sea-green architectural glass layers representing verified security"
+                  alt="Architectural glass structure representing security verification"
                   referrerPolicy="no-referrer"
-                  className="h-full w-full rounded-xl object-cover"
+                  className="aspect-[4/3] w-full rounded-lg object-cover"
                 />
               </div>
             </div>
@@ -211,33 +207,25 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
         {/* Workflow Section */}
         <section
           id="workflow"
-          className="border-t border-[var(--border)] bg-[var(--surface-secondary)]/55 py-16 lg:py-20"
+          className="border-t border-[var(--border)] bg-[var(--surface-secondary)] py-10 sm:py-14"
         >
-          <div className="mx-auto max-w-6xl px-6">
-            <div className="max-w-2xl">
-              <p className="text-sm font-semibold text-[var(--sea-green-dark)]">
-                Simple Guided Workflow
-              </p>
-              <h2 className="mt-2 font-display text-3xl font-semibold tracking-tight text-[var(--text-primary)] text-balance">
-                Clear stages from discovery to verified protection
+          <div className="mx-auto max-w-6xl px-4 sm:px-6">
+            <div className="max-w-xl">
+              <h2 className="font-display text-xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-2xl text-balance">
+                Four stages from check to verified fix
               </h2>
-              <p className="mt-3 text-base text-[var(--text-secondary)]">
-                Connect → Check → Understand with AI → Fix via GitHub PR →
-                Verify Live → Guard Runtime. Every step explains what to do and
-                how to do it.
-              </p>
             </div>
 
-            <div className="mt-10 grid grid-cols-1 gap-6 md:grid-cols-2">
+            <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
               {WORKFLOW_STEPS.map((item) => (
-                <div key={item.step} className="glass-card rounded-xl p-6">
-                  <p className="text-sm font-semibold text-[var(--sea-green-dark)]">
+                <div key={item.step} className="glass-card rounded-xl p-5">
+                  <p className="text-xs font-semibold text-[var(--olive-dark)]">
                     {item.step}
                   </p>
-                  <h3 className="mt-2 font-display text-lg font-semibold text-[var(--text-primary)]">
+                  <h3 className="mt-1.5 font-display text-base font-semibold text-[var(--text-primary)]">
                     {item.title}
                   </h3>
-                  <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
                     {item.detail}
                   </p>
                 </div>
@@ -247,31 +235,28 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
         </section>
 
         {/* Real Checks Section */}
-        <section id="checks" className="border-t border-[var(--border)] py-16 lg:py-20">
-          <div className="mx-auto max-w-6xl px-6">
-            <div className="max-w-2xl">
-              <p className="text-sm font-semibold text-[var(--sea-green-dark)]">
-                Grounded Diagnostics
-              </p>
-              <h2 className="mt-2 font-display text-3xl font-semibold tracking-tight text-[var(--text-primary)] text-balance">
-                Checks backed by real evidence, never simulated numbers
+        <section id="checks" className="border-t border-[var(--border)] py-10 sm:py-14">
+          <div className="mx-auto max-w-6xl px-4 sm:px-6">
+            <div className="max-w-xl">
+              <h2 className="font-display text-xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-2xl text-balance">
+                Evidence-backed inspection surfaces
               </h2>
             </div>
 
-            <div className="mt-10 grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
               {CHECK_SURFACES.map((surface) => (
-                <div key={surface.label} className="glass-card rounded-xl p-6">
+                <div key={surface.label} className="glass-card rounded-xl p-5">
                   <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
                     {surface.label}
                   </h3>
-                  <ul className="mt-4 space-y-2.5">
+                  <ul className="mt-3 space-y-2">
                     {surface.items.map((point) => (
                       <li
                         key={point}
-                        className="flex items-start gap-2.5 text-sm leading-relaxed text-[var(--text-secondary)]"
+                        className="flex items-start gap-2 text-sm leading-relaxed text-[var(--text-secondary)]"
                       >
                         <CheckCircle2
-                          className="mt-0.5 h-4 w-4 shrink-0 text-[var(--sea-green-dark)]"
+                          className="mt-0.5 h-4 w-4 shrink-0 text-[var(--olive)]"
                           aria-hidden="true"
                         />
                         <span>{point}</span>
@@ -284,45 +269,43 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
           </div>
         </section>
 
-        {/* Truthfulness Guarantee */}
+        {/* Control & Truthfulness Guarantee */}
         <section
           id="protection"
-          className="border-t border-[var(--border)] bg-[var(--surface-secondary)]/45 py-16 lg:py-20"
+          className="border-t border-[var(--border)] bg-[var(--surface-secondary)] py-10 sm:py-14"
         >
-          <div className="mx-auto grid max-w-6xl grid-cols-1 gap-10 px-6 lg:grid-cols-12 lg:items-center">
+          <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 px-4 sm:px-6 lg:grid-cols-12 lg:items-center">
             <div className="lg:col-span-5">
-              <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2">
+              <div className="glass-card overflow-hidden rounded-xl p-1.5">
                 <img
                   src="/src/assets/images/hackera_calm_vault.jpg"
-                  alt="Balanced architectural glass vault representing verified safety"
+                  alt="Balanced architectural vault representing controlled access"
                   referrerPolicy="no-referrer"
-                  className="h-full w-full rounded-xl object-cover"
+                  className="aspect-[4/3] w-full rounded-lg object-cover"
                 />
               </div>
             </div>
 
-            <div className="lg:col-span-7">
-              <div className="inline-flex items-center gap-2 text-sm font-semibold text-[var(--sea-green-dark)]">
-                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                <span>Truthfulness & Human Control Guarantee</span>
-              </div>
-              <h2 className="mt-3 font-display text-3xl font-semibold tracking-tight text-[var(--text-primary)] text-balance">
-                Empty states when nothing is connected. Proof when something is.
-              </h2>
-              <p className="mt-4 text-base leading-relaxed text-[var(--text-secondary)]">
-                New workspaces start clean—never with a fabricated score or
-                synthetic alert stream. Every finding cites the exact header,
-                advisory, or source line observed, and repository pull requests
-                are only opened after your explicit review and approval.
+            <div className="lg:col-span-7 min-w-0">
+              <p className="text-xs font-semibold text-[var(--olive-dark)]">
+                Human Approval &amp; Evidence First
               </p>
-              <div className="mt-7">
+              <h2 className="mt-2 font-display text-xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-2xl text-balance">
+                No simulated scores. Pull requests require your review.
+              </h2>
+              <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)] sm:text-base">
+                Workspaces start clean until you connect a target. Every finding
+                cites the exact header, advisory, or file line observed, and
+                repository Pull Requests are only opened after explicit review.
+              </p>
+              <div className="mt-5">
                 <button
                   type="button"
                   onClick={handleSignIn}
                   disabled={signingIn}
-                  className="glass-btn-primary inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="glass-btn-primary inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer sm:w-auto"
                 >
-                  <span>Open your workspace</span>
+                  <span>Open workspace</span>
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
               </div>
@@ -331,30 +314,14 @@ export function LandingView({ onOpen404 }: { onOpen404?: () => void }) {
         </section>
       </main>
 
-      <footer className="border-t border-[var(--border)] bg-[var(--surface)] py-8">
-        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-6 text-sm text-[var(--text-secondary)] sm:flex-row sm:items-center">
-          <div className="flex items-center gap-3">
-            <span className="font-display font-semibold text-[var(--text-primary)]">
-              HACKERA
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>Real checks. Clear guidance.</span>
-          </div>
-          <div className="flex items-center gap-4 text-xs text-[var(--text-muted)]">
-            <span>Live diagnostics, AI guidance, and human-approved GitHub PRs.</span>
-            {onOpen404 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={onOpen404}
-                  className="glass-btn-secondary rounded-lg px-3 py-1.5 font-medium text-[var(--sea-green-deep)] cursor-pointer"
-                >
-                  3D 404 overview
-                </button>
-              </>
-            )}
-          </div>
+      <footer className="border-t border-[var(--border)] bg-[var(--surface)] py-6">
+        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-2 px-4 text-xs text-[var(--text-secondary)] sm:flex-row sm:items-center sm:px-6">
+          <span className="font-display font-semibold text-[var(--text-primary)]">
+            HACKERA
+          </span>
+          <span className="text-[var(--text-muted)]">
+            Live security checks, guided remediation, and human-approved GitHub PRs.
+          </span>
         </div>
       </footer>
     </div>

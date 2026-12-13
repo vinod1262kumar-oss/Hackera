@@ -5,6 +5,12 @@ import {
   fetchGithubAccount,
   type GithubRepoSummary,
 } from './github-autofix.ts';
+import {
+  GithubIntegrationError,
+  extractGithubErrorInfo,
+  logGithubDiag,
+  sanitizeGithubDiagnosticMessage,
+} from './github-diagnostics.ts';
 import { decryptSecret, encryptSecret, verifyOAuthState } from './security.ts';
 
 export type IntegrationState =
@@ -22,11 +28,124 @@ export interface GithubAppConfig {
   oauthConfigured: boolean;
   clientId: string | null;
   clientSecret: string | null;
+  appClientId: string | null;
+  appClientIdError: string | null;
+  appClientSecret: string | null;
   oauthClientId: string | null;
   oauthClientSecret: string | null;
   appSlug: string | null;
+  appSlugValid: boolean;
+  appSlugError: string | null;
   appId: string | null;
+  appIdError: string | null;
   privateKey: string | null;
+  appPrivateKeyError: string | null;
+}
+
+function stripOuterQuotes(raw: string | undefined | null): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+const GITHUB_APP_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/;
+const GITHUB_APP_CLIENT_ID_RE =
+  /^(?:Iv1\.[A-Za-z0-9_-]{6,}|Iv23[A-Za-z0-9_-]{6,}|Ov23[A-Za-z0-9_-]{6,}|[A-Za-z0-9][A-Za-z0-9._-]{9,63})$/;
+
+export function validateGithubAppSlug(rawSlug: string | undefined | null): {
+  valid: boolean;
+  slug: string | null;
+  error: string | null;
+} {
+  const trimmed = stripOuterQuotes(rawSlug);
+  if (!trimmed) {
+    return { valid: true, slug: 'hackera-v2', error: null };
+  }
+  if (!GITHUB_APP_SLUG_RE.test(trimmed) || trimmed.includes('--')) {
+    return {
+      valid: false,
+      slug: null,
+      error: `Invalid GITHUB_APP_SLUG "${trimmed}". Use the lowercase GitHub App URL slug (for example "hackera-v2"), not the app display name.`,
+    };
+  }
+  return { valid: true, slug: trimmed, error: null };
+}
+
+export function validateGithubAppId(rawAppId: string | undefined | null): {
+  valid: boolean;
+  appId: string | null;
+  error: string | null;
+} {
+  const trimmed = stripOuterQuotes(rawAppId);
+  if (!trimmed) {
+    return { valid: true, appId: null, error: null };
+  }
+  if (/^(Iv1\.|Iv23|Ov23)/i.test(trimmed)) {
+    return {
+      valid: false,
+      appId: null,
+      error:
+        'GITHUB_APP_ID appears to contain a GitHub App Client ID instead of the numeric App ID. Set GITHUB_APP_ID to your numeric App ID and put the Client ID in GITHUB_APP_CLIENT_ID.',
+    };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      valid: false,
+      appId: null,
+      error: `Invalid GITHUB_APP_ID "${trimmed}". Expected a numeric GitHub App ID.`,
+    };
+  }
+  return { valid: true, appId: trimmed, error: null };
+}
+
+export function validateGithubAppClientId(rawClientId: string | undefined | null): {
+  valid: boolean;
+  clientId: string | null;
+  error: string | null;
+} {
+  const cleaned = stripOuterQuotes(rawClientId);
+  if (!cleaned) {
+    return { valid: true, clientId: null, error: null };
+  }
+  if (/^\d+$/.test(cleaned)) {
+    return {
+      valid: false,
+      clientId: null,
+      error:
+        'GITHUB_APP_CLIENT_ID appears to contain a numeric App ID instead of the GitHub App Client ID (e.g. "Iv1..." or "Iv23li...").',
+    };
+  }
+  if (/^(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)/i.test(cleaned)) {
+    return {
+      valid: false,
+      clientId: null,
+      error:
+        'GITHUB_APP_CLIENT_ID contains a GitHub access token instead of the GitHub App Client ID.',
+    };
+  }
+  if (/\s|[:/?#]/.test(cleaned)) {
+    return {
+      valid: false,
+      clientId: null,
+      error:
+        'Invalid GITHUB_APP_CLIENT_ID: Client ID must not contain whitespace or URL characters.',
+    };
+  }
+  if (!GITHUB_APP_CLIENT_ID_RE.test(cleaned)) {
+    return {
+      valid: false,
+      clientId: null,
+      error:
+        'Invalid GITHUB_APP_CLIENT_ID format. Expected your GitHub App Client ID (e.g. "Iv1..." or "Iv23li...").',
+    };
+  }
+  return { valid: true, clientId: cleaned, error: null };
 }
 
 export interface SanitizedIntegrationStatus {
@@ -47,6 +166,9 @@ export interface SanitizedIntegrationStatus {
   canCreatePullRequests: boolean;
   tokenExpiresAt: string | null;
   lastError: string | null;
+  lastErrorCategory?: string | null;
+  lastErrorStep?: string | null;
+  lastCorrelationId?: string | null;
   lastVerifiedAt: string | null;
   revokedAt: string | null;
   updatedAt: string | null;
@@ -69,6 +191,9 @@ interface StoredCredentialRecord {
   tokenExpiresAt: string | null;
   refreshTokenExpiresAt: string | null;
   lastError: string | null;
+  lastErrorCategory?: string | null;
+  lastErrorStep?: string | null;
+  lastCorrelationId?: string | null;
   lastVerifiedAt: string | null;
   revokedAt: string | null;
   updatedAt: string;
@@ -84,8 +209,12 @@ const globalCred = globalThis as typeof globalThis & {
 
 const records = (globalCred.__hackeraCredRecords ??= new Map<string, StoredCredentialRecord>());
 
+function isTestRuntime(): boolean {
+  return process.env['NODE_ENV'] === 'test' || Boolean(process.env['VITEST']);
+}
+
 function loadRecordsFromDisk(): void {
-  if (globalCred.__hackeraCredLoaded || process.env['NODE_ENV'] === 'test') {
+  if (globalCred.__hackeraCredLoaded || isTestRuntime()) {
     globalCred.__hackeraCredLoaded = true;
     return;
   }
@@ -108,7 +237,7 @@ function loadRecordsFromDisk(): void {
 }
 
 function saveRecordsToDisk(): void {
-  if (process.env['NODE_ENV'] === 'test') return;
+  if (isTestRuntime()) return;
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(
@@ -122,38 +251,112 @@ function saveRecordsToDisk(): void {
 }
 
 export function normalizePrivateKey(rawKey: string): string {
-  let key = rawKey.trim();
+  let key = stripOuterQuotes(rawKey);
+  if (key.includes('\\r\\n')) {
+    key = key.replace(/\\r\\n/g, '\n');
+  }
   if (key.includes('\\n')) {
     key = key.replace(/\\n/g, '\n');
   }
+  key = key.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (!key.includes('-----BEGIN') && /^[A-Za-z0-9+/=\s]+$/.test(key)) {
     try {
-      const decoded = Buffer.from(key, 'base64').toString('utf8');
+      const decoded = Buffer.from(key.replace(/\s+/g, ''), 'base64').toString('utf8').trim();
       if (decoded.includes('-----BEGIN')) {
-        key = decoded;
+        key = decoded.replace(/\r\n/g, '\n');
       }
     } catch {
       // Keep key
     }
   }
+  // Reconstruct PEM line breaks if a PEM was flattened onto a single line with spaces
+  const singleLinePem = key.match(
+    /^(-----BEGIN [A-Z0-9 ]+-----)\s+([A-Za-z0-9+/=\s]+?)\s+(-----END [A-Z0-9 ]+-----)$/,
+  );
+  if (singleLinePem) {
+    const [, beginHeader, bodyRaw, endFooter] = singleLinePem;
+    const compactBody = bodyRaw.replace(/\s+/g, '');
+    const wrapped = compactBody.match(/.{1,64}/g)?.join('\n') ?? compactBody;
+    key = `${beginHeader}\n${wrapped}\n${endFooter}`;
+  }
   return key;
 }
 
+export function validateGithubAppPrivateKey(rawKey: string | undefined | null): {
+  valid: boolean;
+  privateKey: string | null;
+  error: string | null;
+} {
+  const stripped = stripOuterQuotes(rawKey);
+  if (!stripped) {
+    return { valid: true, privateKey: null, error: null };
+  }
+  const normalized = normalizePrivateKey(stripped);
+  if (!normalized.includes('-----BEGIN') || !normalized.includes('PRIVATE KEY-----')) {
+    return {
+      valid: false,
+      privateKey: null,
+      error:
+        'GITHUB_APP_PRIVATE_KEY does not appear to be a valid PEM private key (missing BEGIN/END PRIVATE KEY header).',
+    };
+  }
+  try {
+    const keyObj = crypto.createPrivateKey(normalized);
+    if (keyObj.type !== 'private') {
+      return {
+        valid: false,
+        privateKey: null,
+        error: 'GITHUB_APP_PRIVATE_KEY must be a private key, not a public key.',
+      };
+    }
+    return { valid: true, privateKey: normalized, error: null };
+  } catch {
+    return {
+      valid: false,
+      privateKey: null,
+      error:
+        'GITHUB_APP_PRIVATE_KEY could not be parsed as an unencrypted RSA PEM private key. Ensure line breaks (or \\n) are intact and no passphrase is required.',
+    };
+  }
+}
+
 export function generateAppJwt(appId: string, privateKey: string): string {
+  const cleanAppId = stripOuterQuotes(appId);
+  const keyCheck = validateGithubAppPrivateKey(privateKey);
+  if (!keyCheck.valid || !keyCheck.privateKey) {
+    throw new GithubIntegrationError({
+      category: 'app_private_key_invalid',
+      step: 'app_jwt_sign',
+      message:
+        keyCheck.error ||
+        'GITHUB_APP_PRIVATE_KEY is invalid and cannot sign a GitHub App JWT.',
+      httpStatus: 500,
+    });
+  }
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' }), 'utf8').toString('base64url');
   const payload = Buffer.from(
     JSON.stringify({
       iat: now - 60,
       exp: now + 600,
-      iss: appId,
+      iss: cleanAppId,
     }),
     'utf8',
   ).toString('base64url');
-  const sign = crypto.createSign('RSA-SHA256');
-  sign.update(`${header}.${payload}`);
-  const signature = sign.sign(privateKey, 'base64url');
-  return `${header}.${payload}.${signature}`;
+  try {
+    const sign = crypto.createSign('RSA-SHA256');
+    sign.update(`${header}.${payload}`);
+    const signature = sign.sign(keyCheck.privateKey, 'base64url');
+    return `${header}.${payload}.${signature}`;
+  } catch {
+    throw new GithubIntegrationError({
+      category: 'app_private_key_invalid',
+      step: 'app_jwt_sign',
+      message:
+        'Failed to sign GitHub App JWT with GITHUB_APP_PRIVATE_KEY. Verify it is an unencrypted RS256 private key PEM.',
+      httpStatus: 500,
+    });
+  }
 }
 
 export async function createInstallationAccessToken(installationId: string): Promise<{
@@ -162,31 +365,85 @@ export async function createInstallationAccessToken(installationId: string): Pro
   permissions: Record<string, string>;
 }> {
   const cfg = getGithubAppConfig();
+  if (cfg.appIdError) {
+    throw new GithubIntegrationError({
+      category: 'app_config_invalid',
+      step: 'app_jwt_sign',
+      message: cfg.appIdError,
+      httpStatus: 400,
+    });
+  }
+  if (cfg.appPrivateKeyError) {
+    throw new GithubIntegrationError({
+      category: 'app_private_key_invalid',
+      step: 'app_jwt_sign',
+      message: cfg.appPrivateKeyError,
+      httpStatus: 500,
+    });
+  }
   if (!cfg.appId || !cfg.privateKey) {
-    throw new Error(
-      'GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY must be configured on the server to generate installation tokens.',
-    );
+    throw new GithubIntegrationError({
+      category: 'app_config_invalid',
+      step: 'app_jwt_sign',
+      message:
+        'GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY must be configured on the server to generate installation tokens.',
+      httpStatus: 500,
+    });
   }
   const appJwt = generateAppJwt(cfg.appId, cfg.privateKey);
-  const res = await fetch(
-    `https://api.github.com/app/installations/${encodeURIComponent(installationId)}/access_tokens`,
-    {
-      method: 'POST',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${appJwt}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'HACKERA-Security-Platform',
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://api.github.com/app/installations/${encodeURIComponent(installationId)}/access_tokens`,
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${appJwt}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'HACKERA-Security-Platform',
+        },
+        signal: AbortSignal.timeout(10000),
       },
-      signal: AbortSignal.timeout(10000),
-    },
-  );
+    );
+  } catch (err) {
+    throw new GithubIntegrationError({
+      category: 'installation_token_failed',
+      step: 'installation_token_create',
+      message: `Network error contacting GitHub while creating installation access token: ${err instanceof Error ? err.message : 'timeout'}`,
+      httpStatus: 502,
+    });
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(
-      `Failed to generate GitHub App installation access token (${res.status}): ${errText.slice(0, 180)}`,
-    );
+    const safeDetail = sanitizeGithubDiagnosticMessage(errText.slice(0, 180));
+    if (res.status === 401) {
+      throw new GithubIntegrationError({
+        category: 'app_jwt_rejected',
+        step: 'installation_token_create',
+        message:
+          'GitHub rejected the server App JWT (HTTP 401) when creating an installation access token. Verify GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY belong to the same GitHub App.',
+        httpStatus: 502,
+        githubStatus: res.status,
+      });
+    }
+    if (res.status === 404) {
+      throw new GithubIntegrationError({
+        category: 'installation_not_found',
+        step: 'installation_token_create',
+        message: `GitHub App installation #${installationId} was not found for GITHUB_APP_ID (HTTP 404). Verify GITHUB_APP_ID matches Hackera v2.`,
+        httpStatus: 400,
+        githubStatus: res.status,
+      });
+    }
+    throw new GithubIntegrationError({
+      category: 'installation_token_failed',
+      step: 'installation_token_create',
+      message: `Failed to generate GitHub App installation access token (HTTP ${res.status}): ${safeDetail}`,
+      httpStatus: 502,
+      githubStatus: res.status,
+    });
   }
 
   const json = (await res.json()) as {
@@ -203,34 +460,52 @@ export async function createInstallationAccessToken(installationId: string): Pro
 }
 
 export function getGithubAppConfig(): GithubAppConfig {
-  const appClientId = process.env['GITHUB_APP_CLIENT_ID']?.trim() || null;
-  const appClientSecret = process.env['GITHUB_APP_CLIENT_SECRET']?.trim() || null;
-  const oauthClientId = process.env['GITHUB_CLIENT_ID']?.trim() || null;
-  const oauthClientSecret = process.env['GITHUB_CLIENT_SECRET']?.trim() || null;
-  const appId = process.env['GITHUB_APP_ID']?.trim() || null;
-  const rawKey = process.env['GITHUB_APP_PRIVATE_KEY']?.trim() || null;
-  const privateKey = rawKey ? normalizePrivateKey(rawKey) : null;
+  const appClientIdCheck = validateGithubAppClientId(process.env['GITHUB_APP_CLIENT_ID']);
+  const appClientId = appClientIdCheck.clientId;
+  const appClientSecret = stripOuterQuotes(process.env['GITHUB_APP_CLIENT_SECRET']) || null;
+  const oauthClientId = stripOuterQuotes(process.env['GITHUB_CLIENT_ID']) || null;
+  const oauthClientSecret = stripOuterQuotes(process.env['GITHUB_CLIENT_SECRET']) || null;
 
-  const clientId = appClientId || oauthClientId;
-  const clientSecret = appClientSecret || oauthClientSecret;
-  const rawSlug = process.env['GITHUB_APP_SLUG']?.trim() || 'hackera-v2';
-  const appSlug = /^[a-z0-9-]+$/.test(rawSlug) ? rawSlug : 'hackera-v2';
+  const appIdCheck = validateGithubAppId(process.env['GITHUB_APP_ID']);
+  const keyCheck = validateGithubAppPrivateKey(process.env['GITHUB_APP_PRIVATE_KEY']);
+  const privateKey = keyCheck.privateKey;
 
+  const slugCheck = validateGithubAppSlug(process.env['GITHUB_APP_SLUG']);
+  const hasExplicitSlug = Boolean(stripOuterQuotes(process.env['GITHUB_APP_SLUG']));
+  const hasRawPrivateKey = Boolean(stripOuterQuotes(process.env['GITHUB_APP_PRIVATE_KEY']));
   const hasAppCreds = Boolean(appClientId && appClientSecret);
-  const hasAppKey = Boolean(appId && privateKey);
-  const appConfigured = Boolean(hasAppCreds || hasAppKey || process.env['GITHUB_APP_SLUG']);
+  const hasAppKey = Boolean(appIdCheck.appId && privateKey && keyCheck.valid);
+  const appConfigured = Boolean(
+    hasAppCreds ||
+      hasAppKey ||
+      hasExplicitSlug ||
+      hasRawPrivateKey ||
+      stripOuterQuotes(process.env['GITHUB_APP_ID']) ||
+      stripOuterQuotes(process.env['GITHUB_APP_CLIENT_ID']),
+  );
+
+  const clientId = appConfigured ? appClientId : oauthClientId;
+  const clientSecret = appConfigured ? appClientSecret : oauthClientSecret;
+  const oauthConfigured = Boolean(oauthClientId && oauthClientSecret);
 
   return {
-    configured: Boolean((clientId && clientSecret) || hasAppKey),
+    configured: Boolean(hasAppKey || hasAppCreds || oauthConfigured),
     appConfigured,
-    oauthConfigured: Boolean(oauthClientId && oauthClientSecret),
+    oauthConfigured,
     clientId,
     clientSecret,
+    appClientId,
+    appClientIdError: appClientIdCheck.error,
+    appClientSecret,
     oauthClientId,
     oauthClientSecret,
-    appSlug,
-    appId,
+    appSlug: slugCheck.slug,
+    appSlugValid: slugCheck.valid,
+    appSlugError: slugCheck.error,
+    appId: appIdCheck.appId,
+    appIdError: appIdCheck.error,
     privateKey,
+    appPrivateKeyError: keyCheck.error,
   };
 }
 
@@ -238,8 +513,159 @@ function ghHeaders(token: string): Record<string, string> {
   return {
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
     'User-Agent': 'HACKERA-GitHub-Manager/1.0',
   };
+}
+
+interface RawGithubRepoItem {
+  id: number;
+  full_name: string;
+  name: string;
+  owner?: { login?: string };
+  private?: boolean;
+  default_branch?: string;
+  language?: string | null;
+  updated_at?: string;
+  html_url?: string;
+  permissions?: { push?: boolean; admin?: boolean; pull?: boolean };
+}
+
+function mapRawGithubRepo(r: RawGithubRepoItem): GithubRepoSummary {
+  return {
+    id: r.id,
+    fullName: r.full_name,
+    name: r.name,
+    owner: r.owner?.login || r.full_name.split('/')[0] || '',
+    private: Boolean(r.private),
+    defaultBranch: r.default_branch || 'main',
+    language: r.language ?? null,
+    updatedAt: r.updated_at || new Date().toISOString(),
+    htmlUrl: r.html_url || '',
+    permissions: r.permissions,
+  };
+}
+
+function parseNextLinkUrl(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  const parts = linkHeader.split(',');
+  for (const part of parts) {
+    const match = part.match(/<([^>]+)>\s*;\s*rel="([^"]+)"/i);
+    if (match && match[2]?.toLowerCase() === 'next' && match[1]) {
+      try {
+        const parsed = new URL(match[1]);
+        if (parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'api.github.com') {
+          return parsed.toString();
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchPaginatedGithubRepos(
+  initialUrl: string,
+  headers: Record<string, string>,
+  extractArray: (json: unknown) => RawGithubRepoItem[],
+  maxPages = 10,
+): Promise<{ ok: boolean; status: number; repositories: GithubRepoSummary[]; errorText?: string }> {
+  const seen = new Set<string>();
+  const repositories: GithubRepoSummary[] = [];
+  let nextUrl: string | null = initialUrl;
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < maxPages) {
+    pageCount += 1;
+    const res = await fetch(nextUrl, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        status: res.status,
+        repositories,
+        errorText: errText.slice(0, 180),
+      };
+    }
+
+    const json = (await res.json()) as unknown;
+    const items = extractArray(json);
+    for (const item of items) {
+      if (!item || typeof item.full_name !== 'string') continue;
+      if (seen.has(item.full_name)) continue;
+      seen.add(item.full_name);
+      repositories.push(mapRawGithubRepo(item));
+    }
+
+    const linkNext = parseNextLinkUrl(res.headers?.get?.('link') ?? null);
+    if (linkNext) {
+      nextUrl = linkNext;
+    } else if (items.length >= 100) {
+      const u = new URL(nextUrl);
+      const curPage = Number(u.searchParams.get('page') || '1');
+      u.searchParams.set('page', String(curPage + 1));
+      nextUrl = u.toString();
+    } else {
+      nextUrl = null;
+    }
+  }
+
+  return { ok: true, status: 200, repositories };
+}
+
+interface RawGithubInstallationItem {
+  id: number;
+  app_slug?: string;
+  permissions?: Record<string, string>;
+  repository_selection?: string;
+  account?: { login?: string; avatar_url?: string; name?: string };
+}
+
+async function fetchUserInstallationsPaginated(
+  token: string,
+  maxPages = 5,
+): Promise<{ ok: boolean; status: number; installations: RawGithubInstallationItem[] }> {
+  const seenIds = new Set<number>();
+  const installations: RawGithubInstallationItem[] = [];
+  let nextUrl: string | null = 'https://api.github.com/user/installations?per_page=100';
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < maxPages) {
+    pageCount += 1;
+    const res = await fetch(nextUrl, {
+      headers: ghHeaders(token),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, installations };
+    }
+    const json = (await res.json()) as { installations?: RawGithubInstallationItem[] };
+    const items = json.installations ?? [];
+    for (const inst of items) {
+      if (inst && typeof inst.id === 'number' && !seenIds.has(inst.id)) {
+        seenIds.add(inst.id);
+        installations.push(inst);
+      }
+    }
+    const linkNext = parseNextLinkUrl(res.headers?.get?.('link') ?? null);
+    if (linkNext) {
+      nextUrl = linkNext;
+    } else if (items.length >= 100) {
+      const u = new URL(nextUrl);
+      const curPage = Number(u.searchParams.get('page') || '1');
+      u.searchParams.set('page', String(curPage + 1));
+      nextUrl = u.toString();
+    } else {
+      nextUrl = null;
+    }
+  }
+
+  return { ok: true, status: 200, installations };
 }
 
 function hasWritePrPermissions(
@@ -302,6 +728,9 @@ function getOrCreateRecord(uid: string): StoredCredentialRecord {
     tokenExpiresAt: null,
     refreshTokenExpiresAt: null,
     lastError: null,
+    lastErrorCategory: null,
+    lastErrorStep: null,
+    lastCorrelationId: null,
     lastVerifiedAt: null,
     revokedAt: null,
     updatedAt: new Date().toISOString(),
@@ -316,6 +745,9 @@ export async function markGithubConnecting(uid: string): Promise<void> {
   rec.state = 'connecting';
   rec.appSlug = config.appSlug;
   rec.lastError = null;
+  rec.lastErrorCategory = null;
+  rec.lastErrorStep = null;
+  rec.lastCorrelationId = null;
   rec.updatedAt = new Date().toISOString();
   records.set(uid, rec);
   saveRecordsToDisk();
@@ -324,10 +756,38 @@ export async function markGithubConnecting(uid: string): Promise<void> {
 export async function markGithubConnectionFailed(
   uid: string,
   errorMessage: string,
+  meta?: {
+    category?: string | null;
+    step?: string | null;
+    correlationId?: string | null;
+  },
 ): Promise<void> {
   const rec = getOrCreateRecord(uid);
   rec.state = 'connection_failed';
-  rec.lastError = errorMessage.slice(0, 300);
+  rec.lastError = sanitizeGithubDiagnosticMessage(errorMessage);
+  rec.lastErrorCategory = meta?.category ?? rec.lastErrorCategory ?? null;
+  rec.lastErrorStep = meta?.step ?? rec.lastErrorStep ?? null;
+  rec.lastCorrelationId = meta?.correlationId ?? rec.lastCorrelationId ?? null;
+  rec.updatedAt = new Date().toISOString();
+  records.set(uid, rec);
+  saveRecordsToDisk();
+}
+
+export async function cancelGithubConnecting(uid: string): Promise<void> {
+  loadRecordsFromDisk();
+  const rec = records.get(uid);
+  if (!rec || rec.state !== 'connecting') return;
+  if (rec.installationId && rec.encryptedAccessToken) {
+    rec.state =
+      hasWritePrPermissions(rec.permissions, rec.scopes ?? '') &&
+      rec.selectedRepos.length > 0
+        ? 'connected'
+        : 'permission_limited';
+  } else if (rec.revokedAt) {
+    rec.state = 'disconnected';
+  } else {
+    rec.state = 'not_connected';
+  }
   rec.updatedAt = new Date().toISOString();
   records.set(uid, rec);
   saveRecordsToDisk();
@@ -342,21 +802,10 @@ export async function fetchInstallationDetails(
   repositories: GithubRepoSummary[];
 }> {
   try {
-    const instRes = await fetch('https://api.github.com/user/installations?per_page=100', {
-      headers: ghHeaders(token),
-      signal: AbortSignal.timeout(10_000),
-    });
+    const instRes = await fetchUserInstallationsPaginated(token);
 
     if (instRes.ok) {
-      const instData = (await instRes.json()) as {
-        installations?: Array<{
-          id: number;
-          app_slug?: string;
-          permissions?: Record<string, string>;
-          repository_selection?: string;
-        }>;
-      };
-      const installations = instData.installations ?? [];
+      const installations = instRes.installations;
       if (installations.length > 0) {
         const cfg = getGithubAppConfig();
         const matched =
@@ -372,39 +821,12 @@ export async function fetchInstallationDetails(
         const instId = String(matched.id);
         const permissions = { ...(matched.permissions ?? {}) };
 
-        const reposRes = await fetch(
-          `https://api.github.com/user/installations/${instId}/repositories?per_page=100`,
-          { headers: ghHeaders(token), signal: AbortSignal.timeout(10_000) },
+        const reposRes = await fetchPaginatedGithubRepos(
+          `https://api.github.com/user/installations/${encodeURIComponent(instId)}/repositories?per_page=100`,
+          ghHeaders(token),
+          (json) => ((json as { repositories?: RawGithubRepoItem[] })?.repositories ?? []),
         );
-        let repositories: GithubRepoSummary[] = [];
-        if (reposRes.ok) {
-          const reposJson = (await reposRes.json()) as {
-            repositories?: Array<{
-              id: number;
-              full_name: string;
-              name: string;
-              owner: { login: string };
-              private: boolean;
-              default_branch: string;
-              language: string | null;
-              updated_at: string;
-              html_url: string;
-              permissions?: { push?: boolean; admin?: boolean; pull?: boolean };
-            }>;
-          };
-          repositories = (reposJson.repositories ?? []).map((r) => ({
-            id: r.id,
-            fullName: r.full_name,
-            name: r.name,
-            owner: r.owner.login,
-            private: r.private,
-            defaultBranch: r.default_branch,
-            language: r.language,
-            updatedAt: r.updated_at,
-            htmlUrl: r.html_url,
-            permissions: r.permissions,
-          }));
-        }
+        const repositories = reposRes.ok ? reposRes.repositories : [];
 
         const hasPush = repositories.some((r) => r.permissions?.push);
         if (hasPush && Object.keys(permissions).length === 0) {
@@ -423,41 +845,19 @@ export async function fetchInstallationDetails(
   // Direct installation repositories check if installationId was explicitly provided
   if (preferredInstallationId) {
     try {
-      const directReposRes = await fetch(
+      const directReposRes = await fetchPaginatedGithubRepos(
         `https://api.github.com/user/installations/${encodeURIComponent(preferredInstallationId)}/repositories?per_page=100`,
-        { headers: ghHeaders(token), signal: AbortSignal.timeout(10_000) },
+        ghHeaders(token),
+        (json) => ((json as { repositories?: RawGithubRepoItem[] })?.repositories ?? []),
       );
       if (directReposRes.ok) {
-        const reposJson = (await directReposRes.json()) as {
-          repositories?: Array<{
-            id: number;
-            full_name: string;
-            name: string;
-            owner: { login: string };
-            private: boolean;
-            default_branch: string;
-            language: string | null;
-            updated_at: string;
-            html_url: string;
-            permissions?: { push?: boolean; admin?: boolean; pull?: boolean };
-          }>;
-        };
-        const repositories: GithubRepoSummary[] = (reposJson.repositories ?? []).map((r) => ({
-          id: r.id,
-          fullName: r.full_name,
-          name: r.name,
-          owner: r.owner.login,
-          private: r.private,
-          defaultBranch: r.default_branch,
-          language: r.language,
-          updatedAt: r.updated_at,
-          htmlUrl: r.html_url,
-          permissions: r.permissions,
-        }));
+        const hasPush = directReposRes.repositories.some((r) => r.permissions?.push);
         return {
           installationId: preferredInstallationId,
-          permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
-          repositories,
+          permissions: hasPush
+            ? { contents: 'write', pull_requests: 'write', metadata: 'read' }
+            : { metadata: 'read' },
+          repositories: directReposRes.repositories,
         };
       }
     } catch {
@@ -465,38 +865,16 @@ export async function fetchInstallationDetails(
     }
   }
 
-  const reposRes = await fetch(
-    'https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator,organization_member',
-    { headers: ghHeaders(token), signal: AbortSignal.timeout(10_000) },
+  const reposRes = await fetchPaginatedGithubRepos(
+    'https://api.github.com/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator,organization_member',
+    ghHeaders(token),
+    (json) => (Array.isArray(json) ? (json as RawGithubRepoItem[]) : []),
+    5,
   );
   if (!reposRes.ok) {
     return { installationId: null, permissions: {}, repositories: [] };
   }
-  const rows = (await reposRes.json()) as Array<{
-    id: number;
-    full_name: string;
-    name: string;
-    owner: { login: string };
-    private: boolean;
-    default_branch: string;
-    language: string | null;
-    updated_at: string;
-    html_url: string;
-    permissions?: { push?: boolean; admin?: boolean; pull?: boolean };
-  }>;
-  const repositories: GithubRepoSummary[] = rows.map((r) => ({
-    id: r.id,
-    fullName: r.full_name,
-    name: r.name,
-    owner: r.owner.login,
-    private: r.private,
-    defaultBranch: r.default_branch,
-    language: r.language,
-    updatedAt: r.updated_at,
-    htmlUrl: r.html_url,
-    permissions: r.permissions,
-  }));
-
+  const repositories = reposRes.repositories;
   const hasPush = repositories.some((r) => r.permissions?.push);
   return {
     installationId: null,
@@ -504,6 +882,72 @@ export async function fetchInstallationDetails(
       ? { contents: 'write', pull_requests: 'write', metadata: 'read' }
       : { metadata: 'read' },
     repositories,
+  };
+}
+
+export async function inspectGithubAppUserAuthorization(opts: {
+  accessToken: string;
+  scope?: string | null;
+  correlationId?: string | null;
+}): Promise<{
+  login: string;
+  name: string | null;
+  avatarUrl: string | null;
+  scopeText: string;
+  installationId: string | null;
+  repoCount: number;
+  installationLookupStatus: number | null;
+}> {
+  const corrId = opts.correlationId || 'gh_user_inspect';
+  let account;
+  try {
+    account = await fetchGithubAccount(opts.accessToken);
+  } catch (err) {
+    throw new GithubIntegrationError({
+      category: 'github_user_lookup_failed',
+      step: 'github_user_lookup',
+      message: `GitHub user profile lookup failed: ${err instanceof Error ? err.message : 'unexpected error'}`,
+      httpStatus: 502,
+    });
+  }
+
+  const instRes = await fetchUserInstallationsPaginated(opts.accessToken).catch(() => ({
+    ok: false,
+    status: 502,
+    installations: [] as RawGithubInstallationItem[],
+  }));
+
+  const cfg = getGithubAppConfig();
+  let matchedInstallationId: string | null = null;
+  if (instRes.ok && instRes.installations.length > 0) {
+    const matched =
+      (cfg.appSlug
+        ? instRes.installations.find(
+            (i) => i.app_slug?.toLowerCase() === cfg.appSlug?.toLowerCase(),
+          )
+        : undefined) ?? instRes.installations[0];
+    if (matched) {
+      matchedInstallationId = String(matched.id);
+    }
+  }
+
+  logGithubDiag(corrId, 'info', 'github.app.user_installations_inspected', {
+    step: 'installation_discovery',
+    installationLookupStatus: instRes.status,
+    status: instRes.status,
+    installationCount: instRes.installations.length,
+    discoveredInstallationId: matchedInstallationId,
+    appSlug: cfg.appSlug,
+  });
+
+  return {
+    login: account.login,
+    name: account.name,
+    avatarUrl: account.avatarUrl,
+    scopeText: opts.scope || account.scopes || '',
+    installationId: matchedInstallationId,
+    repoCount: 0,
+    installationLookupStatus: instRes.status,
   };
 }
 
@@ -535,7 +979,17 @@ export async function completeGithubAppAuthorization(opts: {
     installationId: explicitInstId,
   } = opts;
   const config = getGithubAppConfig();
-  const account = await fetchGithubAccount(accessToken);
+  let account;
+  try {
+    account = await fetchGithubAccount(accessToken);
+  } catch (err) {
+    throw new GithubIntegrationError({
+      category: 'github_user_lookup_failed',
+      step: 'github_user_lookup',
+      message: `GitHub user profile lookup failed: ${err instanceof Error ? err.message : 'unexpected error'}`,
+      httpStatus: 502,
+    });
+  }
   const inst = await fetchInstallationDetails(accessToken, explicitInstId);
   const scopeText = scope || account.scopes || '';
   const canWrite = hasWritePrPermissions(inst.permissions, scopeText);
@@ -579,6 +1033,9 @@ export async function completeGithubAppAuthorization(opts: {
   rec.tokenExpiresAt = tokenExpiresAt;
   rec.refreshTokenExpiresAt = refreshTokenExpiresAt;
   rec.lastError = lastError;
+  rec.lastErrorCategory = null;
+  rec.lastErrorStep = null;
+  rec.lastCorrelationId = null;
   rec.lastVerifiedAt = new Date().toISOString();
   rec.revokedAt = null;
   rec.updatedAt = new Date().toISOString();
@@ -601,6 +1058,8 @@ export async function verifyAndLinkGithubInstallation(opts: {
   uid?: string | null;
   state?: string | null;
   login?: string | null;
+  userAccessToken?: string | null;
+  correlationId?: string | null;
 }): Promise<{
   success: boolean;
   uid: string;
@@ -611,14 +1070,44 @@ export async function verifyAndLinkGithubInstallation(opts: {
   state: IntegrationState;
 }> {
   loadRecordsFromDisk();
+  const corrId = opts.correlationId || 'gh_verify_link';
   const rawId = String(opts.installationId || '').trim();
   if (!/^\d+$/.test(rawId)) {
-    throw new Error(`Invalid GitHub App installation ID "${rawId}". Expected a numeric ID.`);
+    throw new GithubIntegrationError({
+      category: 'installation_verify_failed',
+      step: 'installation_verify',
+      message: `Invalid GitHub App installation ID "${rawId}". Expected a numeric ID.`,
+      httpStatus: 400,
+    });
   }
 
   const config = getGithubAppConfig();
-  let targetUid: string | null = opts.uid ?? null;
+  if (config.appConfigured && !config.appSlugValid) {
+    throw new GithubIntegrationError({
+      category: 'app_config_invalid',
+      step: 'installation_slug_check',
+      message: config.appSlugError || 'Invalid GITHUB_APP_SLUG.',
+      httpStatus: 400,
+    });
+  }
+  if (config.appIdError) {
+    throw new GithubIntegrationError({
+      category: 'app_config_invalid',
+      step: 'app_jwt_sign',
+      message: config.appIdError,
+      httpStatus: 400,
+    });
+  }
+  if (config.appPrivateKeyError) {
+    throw new GithubIntegrationError({
+      category: 'app_private_key_invalid',
+      step: 'app_jwt_sign',
+      message: config.appPrivateKeyError,
+      httpStatus: 500,
+    });
+  }
 
+  let targetUid: string | null = opts.uid ?? null;
   if (!targetUid && opts.state) {
     const verified = verifyOAuthState(opts.state);
     if (verified?.uid) {
@@ -626,76 +1115,145 @@ export async function verifyAndLinkGithubInstallation(opts: {
     }
   }
 
-  if (!targetUid && opts.login) {
-    for (const [recUid, rec] of records.entries()) {
-      if (rec.accountLogin?.toLowerCase() === opts.login.toLowerCase()) {
-        targetUid = recUid;
-        break;
-      }
-    }
-  }
-
   if (!targetUid) {
-    let candidate: StoredCredentialRecord | null = null;
-    let candidateScore = -1;
-    const now = Date.now();
-    for (const rec of records.values()) {
-      let score = 0;
-      if (rec.state === 'connecting') score += 100;
-      if (rec.encryptedAccessToken) score += 50;
-      const ageMs = now - new Date(rec.updatedAt).getTime();
-      if (ageMs < 15 * 60 * 1000) score += 20;
-      if (score > candidateScore) {
-        candidateScore = score;
-        candidate = rec;
-      }
-    }
-    if (candidate && candidateScore >= 20) {
-      targetUid = candidate.uid;
-    }
-  }
-
-  if (!targetUid) {
-    throw new Error('Unable to securely associate GitHub App installation with an authenticated HACKERA user session.');
+    throw new GithubIntegrationError({
+      category: 'session_binding_failed',
+      step: 'state_validation',
+      message:
+        'Unable to securely associate GitHub App installation with an authenticated HACKERA user session.',
+      httpStatus: 400,
+    });
   }
 
   const rec = getOrCreateRecord(targetUid);
-  rec.installationId = rawId;
+  const failAndPersist = (err: unknown): never => {
+    const info = extractGithubErrorInfo(err);
+    rec.state = 'connection_failed';
+    rec.installationId = null;
+    rec.encryptedAccessToken = null;
+    rec.lastError = info.sanitizedMessage;
+    rec.lastErrorCategory = info.category;
+    rec.lastErrorStep = info.step;
+    rec.lastCorrelationId = opts.correlationId ?? null;
+    rec.updatedAt = new Date().toISOString();
+    records.set(targetUid!, rec);
+    saveRecordsToDisk();
+    logGithubDiag(corrId, 'error', 'github.installation.link_failed', {
+      installationId: rawId,
+      step: info.step,
+      category: info.category,
+      httpStatus: info.httpStatus,
+      githubStatus: info.githubStatus,
+      message: info.sanitizedMessage,
+    });
+    if (err instanceof GithubIntegrationError) {
+      throw err;
+    }
+    throw new GithubIntegrationError({
+      category: info.category,
+      step: info.step,
+      message: info.sanitizedMessage,
+      httpStatus: info.httpStatus,
+    });
+  };
+
+  // Optional user token for ownership cross-check or OAuth-during-install fallback
+  let userToken = opts.userAccessToken?.trim() || null;
+  if (!userToken && rec.encryptedAccessToken) {
+    try {
+      const existingToken = decryptSecret(rec.encryptedAccessToken);
+      if (existingToken && !existingToken.startsWith('ghs_')) {
+        userToken = existingToken;
+      }
+    } catch {
+      userToken = null;
+    }
+  }
+
   rec.provider = 'github_app';
   rec.appSlug = config.appSlug;
 
-  let accountLogin = rec.accountLogin || 'github-user';
-  let accountName = rec.accountName || 'GitHub User';
+  let accountLogin = opts.login || rec.accountLogin || 'github-user';
+  let accountName = rec.accountName || accountLogin;
   let avatarUrl: string | null = rec.avatarUrl;
-  let permissions: Record<string, string> = { contents: 'write', pull_requests: 'write', metadata: 'read' };
+  let permissions: Record<string, string> = {};
   let repositories: GithubRepoSummary[] = [];
   let installationToken: string | null = null;
   let tokenExpiresAt: string | null = null;
 
-  // 1. Verify with GitHub App API if appId and privateKey are available
+  // 1. Verify with GitHub App JWT when GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY are configured
   if (config.appId && config.privateKey) {
-    const appJwt = generateAppJwt(config.appId, config.privateKey);
-    const verifyRes = await fetch(
-      `https://api.github.com/app/installations/${encodeURIComponent(rawId)}`,
-      {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${appJwt}`,
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'HACKERA-Security-Platform',
+    let appJwt: string;
+    try {
+      appJwt = generateAppJwt(config.appId, config.privateKey);
+    } catch (err) {
+      failAndPersist(err);
+      throw err;
+    }
+
+    let verifyRes: Response;
+    try {
+      verifyRes = await fetch(
+        `https://api.github.com/app/installations/${encodeURIComponent(rawId)}`,
+        {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${appJwt}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'HACKERA-Security-Platform',
+          },
+          signal: AbortSignal.timeout(10000),
         },
-        signal: AbortSignal.timeout(10000),
-      },
-    );
+      );
+    } catch (err) {
+      failAndPersist(
+        new GithubIntegrationError({
+          category: 'installation_verify_failed',
+          step: 'installation_verify',
+          message: `Network error verifying installation #${rawId} with GitHub: ${err instanceof Error ? err.message : 'timeout'}`,
+          httpStatus: 502,
+        }),
+      );
+      throw err;
+    }
 
     if (!verifyRes.ok) {
       const errText = await verifyRes.text().catch(() => '');
-      rec.state = 'connection_failed';
-      rec.lastError = `Installation #${rawId} could not be verified on GitHub (${verifyRes.status}).`;
-      rec.updatedAt = new Date().toISOString();
-      records.set(targetUid, rec);
-      saveRecordsToDisk();
-      throw new Error(`GitHub App installation #${rawId} was not found or is unauthorized: ${errText.slice(0, 160)}`);
+      const safeDetail = sanitizeGithubDiagnosticMessage(errText.slice(0, 160));
+      if (verifyRes.status === 401) {
+        failAndPersist(
+          new GithubIntegrationError({
+            category: 'app_jwt_rejected',
+            step: 'installation_verify',
+            message:
+              'GitHub rejected the server App JWT (HTTP 401) while verifying installation #' +
+              rawId +
+              '. Verify GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY belong to the same GitHub App.',
+            httpStatus: 502,
+            githubStatus: verifyRes.status,
+          }),
+        );
+      }
+      if (verifyRes.status === 404) {
+        failAndPersist(
+          new GithubIntegrationError({
+            category: 'installation_not_found',
+            step: 'installation_verify',
+            message: `GitHub App installation #${rawId} was not found for GITHUB_APP_ID (HTTP 404). Verify GITHUB_APP_ID matches Hackera v2 and the installation is active.`,
+            httpStatus: 400,
+            githubStatus: verifyRes.status,
+          }),
+        );
+      }
+      failAndPersist(
+        new GithubIntegrationError({
+          category: 'installation_verify_failed',
+          step: 'installation_verify',
+          message: `GitHub App installation #${rawId} was not found or is unauthorized (HTTP ${verifyRes.status}): ${safeDetail}`,
+          httpStatus: 502,
+          githubStatus: verifyRes.status,
+        }),
+      );
     }
 
     const instJson = (await verifyRes.json()) as {
@@ -705,13 +1263,43 @@ export async function verifyAndLinkGithubInstallation(opts: {
       permissions?: Record<string, string>;
     };
 
-    if (config.appSlug && instJson.app_slug && instJson.app_slug.toLowerCase() !== config.appSlug.toLowerCase()) {
-      rec.state = 'connection_failed';
-      rec.lastError = `Installation #${rawId} belongs to app "${instJson.app_slug}", not "${config.appSlug}".`;
-      rec.updatedAt = new Date().toISOString();
-      records.set(targetUid, rec);
-      saveRecordsToDisk();
-      throw new Error(`Installation slug mismatch: ${instJson.app_slug} vs ${config.appSlug}`);
+    if (
+      config.appSlug &&
+      instJson.app_slug &&
+      instJson.app_slug.toLowerCase() !== config.appSlug.toLowerCase()
+    ) {
+      failAndPersist(
+        new GithubIntegrationError({
+          category: 'installation_slug_mismatch',
+          step: 'installation_slug_check',
+          message: `Installation #${rawId} belongs to GitHub App "${instJson.app_slug}", but server GITHUB_APP_SLUG is "${config.appSlug}".`,
+          httpStatus: 400,
+        }),
+      );
+    }
+
+    // If a user OAuth token was also exchanged during installation, verify user owns/has access to installation
+    if (userToken) {
+      const userInsts = await fetchUserInstallationsPaginated(userToken).catch(() => ({
+        ok: false,
+        status: 502,
+        installations: [] as RawGithubInstallationItem[],
+      }));
+      if (userInsts.ok) {
+        const ownsInstallation = userInsts.installations.some(
+          (i) => String(i.id) === String(rawId),
+        );
+        if (!ownsInstallation) {
+          failAndPersist(
+            new GithubIntegrationError({
+              category: 'installation_ownership_mismatch',
+              step: 'installation_ownership_check',
+              message: `Authorized GitHub account does not have access to installation #${rawId}.`,
+              httpStatus: 403,
+            }),
+          );
+        }
+      }
     }
 
     accountLogin = instJson.account?.login || accountLogin;
@@ -721,83 +1309,65 @@ export async function verifyAndLinkGithubInstallation(opts: {
       permissions = instJson.permissions;
     }
 
-    // Generate installation token
-    const tokenData = await createInstallationAccessToken(rawId);
-    installationToken = tokenData.token;
-    tokenExpiresAt = tokenData.expiresAt;
-    if (Object.keys(tokenData.permissions).length > 0) {
-      permissions = tokenData.permissions;
+    // Generate short-lived installation access token using App JWT
+    try {
+      const tokenData = await createInstallationAccessToken(rawId);
+      installationToken = tokenData.token;
+      tokenExpiresAt = tokenData.expiresAt;
+      if (Object.keys(tokenData.permissions).length > 0) {
+        permissions = tokenData.permissions;
+      }
+    } catch (err) {
+      failAndPersist(err);
     }
 
-    // Fetch authorized repositories with installation token
-    const reposRes = await fetch('https://api.github.com/installation/repositories?per_page=100', {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${installationToken}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'HACKERA-Security-Platform',
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-
-    if (reposRes.ok) {
-      const reposJson = (await reposRes.json()) as {
-        repositories?: Array<{
-          id: number;
-          full_name: string;
-          name: string;
-          owner: { login: string };
-          private: boolean;
-          default_branch: string;
-          language: string | null;
-          updated_at: string;
-          html_url: string;
-          permissions?: { push?: boolean; admin?: boolean; pull?: boolean };
-        }>;
-      };
-      repositories = (reposJson.repositories ?? []).map((r) => ({
-        id: r.id,
-        fullName: r.full_name,
-        name: r.name,
-        owner: r.owner.login,
-        private: r.private,
-        defaultBranch: r.default_branch,
-        language: r.language,
-        updatedAt: r.updated_at,
-        htmlUrl: r.html_url,
-        permissions: r.permissions,
-      }));
+    // Fetch ALL authorized repositories across pages using the installation access token
+    let reposRes: { ok: boolean; status: number; repositories: GithubRepoSummary[]; errorText?: string };
+    try {
+      reposRes = await fetchPaginatedGithubRepos(
+        'https://api.github.com/installation/repositories?per_page=100',
+        {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${installationToken}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'HACKERA-Security-Platform',
+        },
+        (json) => ((json as { repositories?: RawGithubRepoItem[] })?.repositories ?? []),
+      );
+    } catch (err) {
+      failAndPersist(
+        new GithubIntegrationError({
+          category: 'installation_repos_failed',
+          step: 'installation_repos_list',
+          message: `Network error listing repositories for installation #${rawId}: ${err instanceof Error ? err.message : 'timeout'}`,
+          httpStatus: 502,
+        }),
+      );
+      throw err;
     }
+    if (!reposRes.ok) {
+      failAndPersist(
+        new GithubIntegrationError({
+          category: 'installation_repos_failed',
+          step: 'installation_repos_list',
+          message: `Failed to list repositories for installation #${rawId} (HTTP ${reposRes.status}).`,
+          httpStatus: 502,
+          githubStatus: reposRes.status,
+        }),
+      );
+    }
+    repositories = reposRes.repositories;
   } else {
-    // Fallback: If App private key is not configured, verify via user token or fetchInstallationDetails
-    let tokenToUse: string | null = null;
-    if (rec.encryptedAccessToken) {
-      try {
-        tokenToUse = decryptSecret(rec.encryptedAccessToken);
-      } catch {}
-    }
-    if (tokenToUse) {
-      const instDetails = await fetchInstallationDetails(tokenToUse, rawId);
-      accountLogin = rec.accountLogin || accountLogin;
-      avatarUrl = rec.avatarUrl || avatarUrl;
-      permissions = instDetails.permissions;
-      repositories = instDetails.repositories;
-    } else {
-      // If no token exists yet, record installationId and mark connecting/permission_limited
-      rec.installationId = rawId;
-      rec.updatedAt = new Date().toISOString();
-      records.set(targetUid, rec);
-      saveRecordsToDisk();
-      return {
-        success: true,
-        uid: targetUid,
-        accountLogin: rec.accountLogin || 'user',
-        installationId: rawId,
-        repoCount: 0,
-        repositories: [],
-        state: 'connecting',
-      };
-    }
+    const missingCfgErr = new GithubIntegrationError({
+      category: 'app_config_invalid',
+      step: 'app_jwt_sign',
+      message:
+        config.appIdError ||
+        config.appPrivateKeyError ||
+        'GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY are required on the server to verify GitHub App installations and mint installation access tokens.',
+      httpStatus: 500,
+    });
+    failAndPersist(missingCfgErr);
   }
 
   const canWrite = hasWritePrPermissions(permissions, rec.scopes ?? '');
@@ -812,6 +1382,7 @@ export async function verifyAndLinkGithubInstallation(opts: {
       ? validKept
       : repositories.slice(0, 20).map((r) => r.fullName);
 
+  rec.installationId = rawId;
   rec.accountLogin = accountLogin;
   rec.accountName = accountName;
   rec.avatarUrl = avatarUrl;
@@ -825,12 +1396,24 @@ export async function verifyAndLinkGithubInstallation(opts: {
   rec.lastError =
     repositories.length === 0
       ? 'No repositories were granted to this installation. Use "Manage GitHub Access" to add repositories.'
-      : null;
+      : !canWrite
+        ? 'GitHub App installation permissions are read-only. Grant Contents and Pull requests read/write access on GitHub to create Pull Requests.'
+        : null;
+  rec.lastErrorCategory = null;
+  rec.lastErrorStep = null;
+  rec.lastCorrelationId = null;
   rec.lastVerifiedAt = new Date().toISOString();
+  rec.revokedAt = null;
   rec.updatedAt = new Date().toISOString();
 
   records.set(targetUid, rec);
   saveRecordsToDisk();
+
+  logGithubDiag(corrId, 'info', 'github.installation.verified', {
+    installationId: rawId,
+    status: finalState,
+    repoCount: repositories.length,
+  });
 
   return {
     success: true,
@@ -848,12 +1431,14 @@ export async function linkGithubInstallation(opts: {
   uid?: string | null;
   login?: string | null;
   state?: string | null;
+  userAccessToken?: string | null;
 }): Promise<{
   linked: boolean;
   uid: string | null;
   login: string | null;
   state: IntegrationState;
   repoCount: number;
+  error?: string;
 }> {
   try {
     const res = await verifyAndLinkGithubInstallation({
@@ -861,6 +1446,7 @@ export async function linkGithubInstallation(opts: {
       uid: opts.uid,
       login: opts.login,
       state: opts.state,
+      userAccessToken: opts.userAccessToken,
     });
     return {
       linked: res.success,
@@ -869,13 +1455,14 @@ export async function linkGithubInstallation(opts: {
       state: res.state,
       repoCount: res.repoCount,
     };
-  } catch {
+  } catch (err) {
     return {
       linked: false,
       uid: opts.uid ?? null,
       login: opts.login ?? null,
       state: 'connection_failed',
       repoCount: 0,
+      error: err instanceof Error ? err.message : 'Installation verification failed.',
     };
   }
 }
@@ -1016,12 +1603,22 @@ export async function getValidGithubAccessToken(uid: string): Promise<{
     };
   }
 
+  const config = getGithubAppConfig();
   const currentState = row.state;
+
+  const canAutoMintInstallationToken =
+    row.provider === 'github_app' &&
+    Boolean(row.installationId) &&
+    Boolean(config.appId && config.privateKey) &&
+    currentState !== 'disconnected' &&
+    currentState !== 'not_connected' &&
+    currentState !== 'connection_failed';
+
   if (
     currentState === 'not_connected' ||
     currentState === 'disconnected' ||
     currentState === 'connection_failed' ||
-    !row.encryptedAccessToken
+    (!row.encryptedAccessToken && !canAutoMintInstallationToken)
   ) {
     return {
       token: null,
@@ -1033,39 +1630,87 @@ export async function getValidGithubAccessToken(uid: string): Promise<{
   }
 
   const isExpiringSoon =
-    row.tokenExpiresAt &&
-    new Date(row.tokenExpiresAt).getTime() - Date.now() < 120_000;
+    !row.encryptedAccessToken ||
+    Boolean(
+      row.tokenExpiresAt &&
+        new Date(row.tokenExpiresAt).getTime() - Date.now() < 120_000,
+    );
 
   let token: string | null = null;
   if (isExpiringSoon) {
-    const refreshed = await attemptRefreshToken(row);
-    if (!refreshed.ok || !refreshed.accessToken) {
-      return {
-        token: null,
-        state: refreshed.nextState ?? 'reauthorization_required',
-        canCreatePullRequests: false,
-        permissions: row.permissions,
-        reason: refreshed.error,
-      };
+    if (canAutoMintInstallationToken && row.installationId) {
+      try {
+        const instTokenData = await createInstallationAccessToken(row.installationId);
+        token = instTokenData.token;
+        row.encryptedAccessToken = encryptSecret(instTokenData.token);
+        row.tokenExpiresAt = instTokenData.expiresAt;
+        if (Object.keys(instTokenData.permissions).length > 0) {
+          row.permissions = instTokenData.permissions;
+        }
+        row.lastVerifiedAt = new Date().toISOString();
+        row.lastError = null;
+        row.updatedAt = new Date().toISOString();
+        records.set(uid, row);
+        saveRecordsToDisk();
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Unable to renew GitHub App installation access token.';
+        row.state = 'reauthorization_required';
+        row.encryptedAccessToken = null;
+        row.lastError = msg.slice(0, 300);
+        row.updatedAt = new Date().toISOString();
+        records.set(uid, row);
+        saveRecordsToDisk();
+        return {
+          token: null,
+          state: 'reauthorization_required',
+          canCreatePullRequests: false,
+          permissions: row.permissions,
+          reason: msg,
+        };
+      }
+    } else {
+      const refreshed = await attemptRefreshToken(row);
+      if (!refreshed.ok || !refreshed.accessToken) {
+        return {
+          token: null,
+          state: refreshed.nextState ?? 'reauthorization_required',
+          canCreatePullRequests: false,
+          permissions: row.permissions,
+          reason: refreshed.error,
+        };
+      }
+      token = refreshed.accessToken;
     }
-    token = refreshed.accessToken;
-  } else {
+  } else if (row.encryptedAccessToken) {
     try {
       token = decryptSecret(row.encryptedAccessToken);
     } catch {
-      row.state = 'reauthorization_required';
-      row.encryptedAccessToken = null;
-      row.lastError = 'Stored credential could not be decrypted. Please reauthorize.';
-      row.updatedAt = new Date().toISOString();
-      records.set(uid, row);
-      saveRecordsToDisk();
-      return {
-        token: null,
-        state: 'reauthorization_required',
-        canCreatePullRequests: false,
-        permissions: row.permissions,
-        reason: 'Please reauthorize GitHub.',
-      };
+      if (canAutoMintInstallationToken && row.installationId) {
+        const instTokenData = await createInstallationAccessToken(row.installationId);
+        token = instTokenData.token;
+        row.encryptedAccessToken = encryptSecret(instTokenData.token);
+        row.tokenExpiresAt = instTokenData.expiresAt;
+        row.updatedAt = new Date().toISOString();
+        records.set(uid, row);
+        saveRecordsToDisk();
+      } else {
+        row.state = 'reauthorization_required';
+        row.encryptedAccessToken = null;
+        row.lastError = 'Stored credential could not be decrypted. Please reauthorize.';
+        row.updatedAt = new Date().toISOString();
+        records.set(uid, row);
+        saveRecordsToDisk();
+        return {
+          token: null,
+          state: 'reauthorization_required',
+          canCreatePullRequests: false,
+          permissions: row.permissions,
+          reason: 'Please reauthorize GitHub.',
+        };
+      }
     }
   }
 
@@ -1075,7 +1720,7 @@ export async function getValidGithubAccessToken(uid: string): Promise<{
   );
   return {
     token,
-    state: currentState,
+    state: row.state,
     canCreatePullRequests,
     permissions: row.permissions,
   };
@@ -1127,11 +1772,27 @@ export async function getSanitizedIntegrationStatus(
       selectedRepos: [],
       canCreatePullRequests: false,
       tokenExpiresAt: null,
-      lastError: null,
+      lastError:
+        config.appSlugError ||
+        config.appIdError ||
+        config.appClientIdError ||
+        config.appPrivateKeyError ||
+        null,
+      lastErrorCategory: null,
+      lastErrorStep: null,
+      lastCorrelationId: null,
       lastVerifiedAt: null,
       revokedAt: null,
       updatedAt: null,
     };
+  }
+
+  if (row.state === 'connecting') {
+    const updatedMs = Date.parse(row.updatedAt || '');
+    if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > 2 * 60 * 1000) {
+      await cancelGithubConnecting(uid);
+      row = records.get(uid) ?? row;
+    }
   }
 
   const tokenCheck = await getValidGithubAccessToken(uid);
@@ -1161,6 +1822,9 @@ export async function getSanitizedIntegrationStatus(
       tokenCheck.canCreatePullRequests,
     tokenExpiresAt: record.tokenExpiresAt,
     lastError: record.lastError,
+    lastErrorCategory: record.lastErrorCategory ?? null,
+    lastErrorStep: record.lastErrorStep ?? null,
+    lastCorrelationId: record.lastCorrelationId ?? null,
     lastVerifiedAt: record.lastVerifiedAt,
     revokedAt: record.revokedAt,
     updatedAt: record.updatedAt,
@@ -1176,83 +1840,78 @@ export async function listAuthorizedRepositories(
   state: IntegrationState;
   permissions: Record<string, string> | null;
 }> {
-  const tokenInfo = await getValidGithubAccessToken(uid);
-  const effectiveToken = tokenInfo.token || cookieFallbackToken || null;
+  loadRecordsFromDisk();
   const row = records.get(uid);
   const config = getGithubAppConfig();
 
   if (row?.provider === 'github_app' && row?.installationId && config.appId && config.privateKey) {
-    try {
-      const instTokenData = await createInstallationAccessToken(row.installationId);
-      const instReposRes = await fetch('https://api.github.com/installation/repositories?per_page=100', {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${instTokenData.token}`,
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'HACKERA-Security-Platform',
-        },
-        signal: AbortSignal.timeout(10000),
-      });
+    const instTokenData = await createInstallationAccessToken(row.installationId);
+    const instReposRes = await fetchPaginatedGithubRepos(
+      'https://api.github.com/installation/repositories?per_page=100',
+      {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${instTokenData.token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'HACKERA-Security-Platform',
+      },
+      (json) => ((json as { repositories?: RawGithubRepoItem[] })?.repositories ?? []),
+    );
 
-      if (instReposRes.ok) {
-        const instReposJson = (await instReposRes.json()) as { repositories?: any[] };
-        const repositories: GithubRepoSummary[] = (instReposJson.repositories ?? []).map((r) => ({
-          id: r.id,
-          fullName: r.full_name,
-          name: r.name,
-          owner: r.owner?.login || '',
-          private: Boolean(r.private),
-          defaultBranch: r.default_branch || 'main',
-          language: r.language || null,
-          updatedAt: r.updated_at || new Date().toISOString(),
-          htmlUrl: r.html_url || '',
-          permissions: r.permissions,
-        }));
-
-        const canWrite = hasWritePrPermissions(instTokenData.permissions, row?.scopes ?? '');
-        const hasRepos = repositories.length > 0;
-        const nextState: IntegrationState =
-          canWrite && hasRepos ? 'connected' : 'permission_limited';
-
-        const existingSelected = new Set(
-          Array.isArray(row?.selectedRepos) ? row.selectedRepos : [],
-        );
-        const availableSlugs = new Set(repositories.map((r) => r.fullName));
-        const validSelected = Array.from(existingSelected).filter((slug) =>
-          availableSlugs.has(slug),
-        );
-        const finalSelected =
-          validSelected.length > 0
-            ? validSelected
-            : repositories.slice(0, 20).map((r) => r.fullName);
-
-        row.permissions = instTokenData.permissions;
-        row.selectedRepos = finalSelected;
-        row.state = nextState;
-        row.encryptedAccessToken = encryptSecret(instTokenData.token);
-        row.tokenExpiresAt = instTokenData.expiresAt;
-        row.lastError = !hasRepos
-          ? 'No repositories are enabled on this GitHub App installation yet.'
-          : !canWrite
-            ? 'GitHub permissions are read-only; write access is required for Pull Request creation.'
-            : null;
-        row.lastVerifiedAt = new Date().toISOString();
-        row.updatedAt = new Date().toISOString();
-        records.set(uid, row);
-        saveRecordsToDisk();
-
-        return {
-          repositories,
-          selectedRepos: finalSelected,
-          state: nextState,
-          permissions: instTokenData.permissions,
-        };
-      }
-    } catch {
-      // Fall through to effectiveToken
+    if (!instReposRes.ok) {
+      const errMsg = `Failed to list authorized GitHub App repositories (${instReposRes.status}).`;
+      row.state = instReposRes.status === 401 || instReposRes.status === 404
+        ? 'reauthorization_required'
+        : 'connection_failed';
+      row.lastError = errMsg;
+      row.updatedAt = new Date().toISOString();
+      records.set(uid, row);
+      saveRecordsToDisk();
+      throw new Error(errMsg);
     }
+
+    const repositories = instReposRes.repositories;
+    const canWrite = hasWritePrPermissions(instTokenData.permissions, row.scopes ?? '');
+    const hasRepos = repositories.length > 0;
+    const nextState: IntegrationState =
+      canWrite && hasRepos ? 'connected' : 'permission_limited';
+
+    const existingSelected = new Set(
+      Array.isArray(row.selectedRepos) ? row.selectedRepos : [],
+    );
+    const availableSlugs = new Set(repositories.map((r) => r.fullName));
+    const validSelected = Array.from(existingSelected).filter((slug) =>
+      availableSlugs.has(slug),
+    );
+    const finalSelected =
+      validSelected.length > 0
+        ? validSelected
+        : repositories.slice(0, 20).map((r) => r.fullName);
+
+    row.permissions = instTokenData.permissions;
+    row.selectedRepos = finalSelected;
+    row.state = nextState;
+    row.encryptedAccessToken = encryptSecret(instTokenData.token);
+    row.tokenExpiresAt = instTokenData.expiresAt;
+    row.lastError = !hasRepos
+      ? 'No repositories are enabled on this GitHub App installation yet.'
+      : !canWrite
+        ? 'GitHub permissions are read-only; write access is required for Pull Request creation.'
+        : null;
+    row.lastVerifiedAt = new Date().toISOString();
+    row.updatedAt = new Date().toISOString();
+    records.set(uid, row);
+    saveRecordsToDisk();
+
+    return {
+      repositories,
+      selectedRepos: finalSelected,
+      state: nextState,
+      permissions: instTokenData.permissions,
+    };
   }
 
+  const tokenInfo = await getValidGithubAccessToken(uid);
+  const effectiveToken = tokenInfo.token || cookieFallbackToken || null;
   if (!effectiveToken) {
     throw new Error(
       tokenInfo.reason || 'GitHub is not connected. Authorize GitHub first.',
@@ -1308,21 +1967,49 @@ export async function updateSelectedRepositories(
   requestedRepos: string[],
   cookieFallbackToken?: string | null,
 ): Promise<string[]> {
-  const tokenInfo = await getValidGithubAccessToken(uid);
-  const effectiveToken = tokenInfo.token || cookieFallbackToken || null;
+  loadRecordsFromDisk();
   const rec = getOrCreateRecord(uid);
+  const config = getGithubAppConfig();
   const authorizedSlugs = new Set<string>();
 
-  if (effectiveToken) {
+  if (rec.provider === 'github_app' && rec.installationId && config.appId && config.privateKey) {
     try {
-      const inst = await fetchInstallationDetails(effectiveToken, rec.installationId);
-      for (const r of inst.repositories) {
-        authorizedSlugs.add(r.fullName);
+      const instTokenData = await createInstallationAccessToken(rec.installationId);
+      const instRepos = await fetchPaginatedGithubRepos(
+        'https://api.github.com/installation/repositories?per_page=100',
+        {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${instTokenData.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'HACKERA-Security-Platform',
+        },
+        (json) => ((json as { repositories?: RawGithubRepoItem[] })?.repositories ?? []),
+      );
+      if (instRepos.ok) {
+        for (const r of instRepos.repositories) {
+          authorizedSlugs.add(r.fullName);
+        }
       }
     } catch {
-      // Fallback if network call fails
+      // Fallback below
     }
   }
+
+  if (authorizedSlugs.size === 0) {
+    const tokenInfo = await getValidGithubAccessToken(uid);
+    const effectiveToken = tokenInfo.token || cookieFallbackToken || null;
+    if (effectiveToken) {
+      try {
+        const inst = await fetchInstallationDetails(effectiveToken, rec.installationId);
+        for (const r of inst.repositories) {
+          authorizedSlugs.add(r.fullName);
+        }
+      } catch {
+        // Fallback if network call fails
+      }
+    }
+  }
+
   if (authorizedSlugs.size === 0 && Array.isArray(rec.selectedRepos)) {
     for (const r of rec.selectedRepos) {
       authorizedSlugs.add(r);
@@ -1366,34 +2053,36 @@ export async function disconnectGithubIntegration(uid: string): Promise<{
   ) {
     try {
       const accessToken = decryptSecret(row.encryptedAccessToken);
-      const clientIdToUse =
-        row.provider === 'github_oauth' && config.oauthClientId
-          ? config.oauthClientId
-          : config.clientId;
-      const clientSecretToUse =
-        row.provider === 'github_oauth' && config.oauthClientSecret
-          ? config.oauthClientSecret
-          : config.clientSecret;
+      if (!accessToken.startsWith('ghs_')) {
+        const clientIdToUse =
+          row.provider === 'github_oauth' && config.oauthClientId
+            ? config.oauthClientId
+            : config.clientId;
+        const clientSecretToUse =
+          row.provider === 'github_oauth' && config.oauthClientSecret
+            ? config.oauthClientSecret
+            : config.clientSecret;
 
-      const basicAuth = Buffer.from(
-        `${clientIdToUse}:${clientSecretToUse}`,
-        'utf8',
-      ).toString('base64');
-      const revokeRes = await fetch(
-        `https://api.github.com/applications/${encodeURIComponent(clientIdToUse)}/grant`,
-        {
-          method: 'DELETE',
-          headers: {
-            Accept: 'application/vnd.github+json',
-            Authorization: `Basic ${basicAuth}`,
-            'Content-Type': 'application/json',
-            'User-Agent': 'HACKERA-GitHub-Manager/1.0',
+        const basicAuth = Buffer.from(
+          `${clientIdToUse}:${clientSecretToUse}`,
+          'utf8',
+        ).toString('base64');
+        const revokeRes = await fetch(
+          `https://api.github.com/applications/${encodeURIComponent(clientIdToUse)}/grant`,
+          {
+            method: 'DELETE',
+            headers: {
+              Accept: 'application/vnd.github+json',
+              Authorization: `Basic ${basicAuth}`,
+              'Content-Type': 'application/json',
+              'User-Agent': 'HACKERA-GitHub-Manager/1.0',
+            },
+            body: JSON.stringify({ access_token: accessToken }),
+            signal: AbortSignal.timeout(8_000),
           },
-          body: JSON.stringify({ access_token: accessToken }),
-          signal: AbortSignal.timeout(8_000),
-        },
-      );
-      revokedUpstream = revokeRes.ok || revokeRes.status === 404;
+        );
+        revokedUpstream = revokeRes.ok || revokeRes.status === 404;
+      }
     } catch {
       revokedUpstream = false;
     }
@@ -1402,12 +2091,17 @@ export async function disconnectGithubIntegration(uid: string): Promise<{
   const prevLogin = row?.accountLogin ?? null;
   const rec = getOrCreateRecord(uid);
   rec.state = 'disconnected';
+  rec.installationId = null;
+  rec.permissions = null;
   rec.encryptedAccessToken = null;
   rec.encryptedRefreshToken = null;
   rec.tokenExpiresAt = null;
   rec.refreshTokenExpiresAt = null;
   rec.selectedRepos = [];
   rec.lastError = null;
+  rec.lastErrorCategory = null;
+  rec.lastErrorStep = null;
+  rec.lastCorrelationId = null;
   rec.revokedAt = new Date().toISOString();
   rec.updatedAt = new Date().toISOString();
   records.set(uid, rec);

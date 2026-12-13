@@ -168,10 +168,10 @@ export function FindingDetailPanel({
   };
 
   return (
-    <div className="glass-card rounded-2xl">
-      <div className="border-b border-[var(--border)] px-6 py-5">
+    <div className="glass-card min-w-0 rounded-xl">
+      <div className="border-b border-[var(--border)] px-4 py-4 sm:px-5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <span
               className={`font-semibold ${SEVERITY_TEXT_COLORS[finding.severity]}`}
             >
@@ -209,23 +209,23 @@ export function FindingDetailPanel({
           </span>
         </div>
 
-        <h3 className="mt-2 font-display text-lg font-semibold text-[var(--text-primary)]">
+        <h3 className="mt-2 font-display text-base sm:text-lg font-semibold text-[var(--text-primary)] break-words">
           {finding.title}
         </h3>
         {finding.affectedLocation && (
           <p className="mt-1 font-mono text-xs text-[var(--sea-green-deep)] break-all">
-            Affected target: {finding.affectedLocation}
+            Target: {finding.affectedLocation}
           </p>
         )}
         {finding.projectName && (
-          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-            Project: {finding.projectName} ({finding.projectTarget})
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)] break-words">
+            {finding.projectName} ({finding.projectTarget})
           </p>
         )}
       </div>
 
-      <div className="space-y-6 p-6">
-        <div className="glass-sage rounded-xl p-4">
+      <div className="space-y-5 p-4 sm:p-5">
+        <div className="glass-sage min-w-0 rounded-xl p-3.5">
           <p className="text-xs font-medium text-[var(--sea-green-deep)]">
             Observed evidence
           </p>
@@ -234,8 +234,8 @@ export function FindingDetailPanel({
           </p>
         </div>
 
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-          <div>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="min-w-0">
             <h4 className="text-xs font-semibold text-[var(--text-secondary)]">
               What this means
             </h4>
@@ -243,7 +243,7 @@ export function FindingDetailPanel({
               {displaySummary}
             </p>
           </div>
-          <div>
+          <div className="min-w-0">
             <h4 className="text-xs font-semibold text-[var(--text-secondary)]">
               Why it matters
             </h4>
@@ -270,15 +270,15 @@ export function FindingDetailPanel({
         </div>
 
         {displaySnippet && (
-          <div>
-            <div className="flex items-center justify-between">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-semibold text-[var(--text-secondary)]">
                 Recommended configuration or code
               </h4>
               <button
                 type="button"
                 onClick={handleCopy}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[var(--sea-green-dark)] hover:bg-[var(--surface-secondary)] cursor-pointer"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[var(--sea-green-dark)] hover:bg-[var(--surface-secondary)] cursor-pointer shrink-0"
               >
                 {copied ? (
                   <>
@@ -293,25 +293,25 @@ export function FindingDetailPanel({
                 )}
               </button>
             </div>
-            <pre className="mt-1.5 overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)]/55 p-3.5 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+            <pre className="mt-1.5 max-w-full overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)]/55 p-3 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
               <code>{displaySnippet}</code>
             </pre>
           </div>
         )}
 
-        <form onSubmit={handleExplain} className="glass-sage rounded-xl p-4">
+        <form onSubmit={handleExplain} className="glass-sage rounded-xl p-3.5">
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
             <input
               type="text"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Ask AI how to apply this fix in your stack (e.g. Nginx, Cloudflare, Next.js)…"
-              className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
+              placeholder="Ask how to apply this fix in your stack (e.g. Nginx, Next.js)…"
+              className="min-h-[38px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
             />
             <button
               type="submit"
               disabled={explaining}
-              className="glass-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              className="glass-btn-secondary inline-flex min-h-[38px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
             >
               <Sparkles
                 className="h-3.5 w-3.5 text-[var(--sea-green-dark)]"
@@ -380,7 +380,7 @@ export function FindingDetailPanel({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] pt-4">
+        <div className="flex flex-col gap-3 border-t border-[var(--border)] pt-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-2">
             {finding.status !== 'in_progress' &&
               finding.status !== 'verified_resolved' && (
@@ -388,7 +388,7 @@ export function FindingDetailPanel({
                   type="button"
                   disabled={statusBusy}
                   onClick={() => handleStatusChange('in_progress')}
-                  className="glass-btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                  className="glass-btn-secondary min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
                 >
                   Mark in progress
                 </button>
@@ -399,7 +399,7 @@ export function FindingDetailPanel({
                   type="button"
                   disabled={statusBusy}
                   onClick={() => handleStatusChange('accepted_risk')}
-                  className="glass-btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                  className="glass-btn-secondary min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] disabled:opacity-60 whitespace-nowrap cursor-pointer"
                 >
                   Accept risk
                 </button>
@@ -409,7 +409,7 @@ export function FindingDetailPanel({
                 type="button"
                 disabled={statusBusy}
                 onClick={() => handleStatusChange('open')}
-                className="glass-btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                className="glass-btn-secondary min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 Reopen finding
               </button>
@@ -420,7 +420,7 @@ export function FindingDetailPanel({
             type="button"
             disabled={verifying || !project}
             onClick={handleVerifyFix}
-            className="glass-btn-primary inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            className="glass-btn-primary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`}

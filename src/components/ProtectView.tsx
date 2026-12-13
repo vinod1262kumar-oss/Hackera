@@ -260,18 +260,12 @@ export function ProtectView({
   const middlewareSnippet = `const guardRes = await fetch("${window.location.origin}/api/v1/guard", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "x-hackera-key": process.env.HACKERA_GUARD_KEY,\n  },\n  body: JSON.stringify({ payload: userPrompt }),\n});\nconst guard = await guardRes.json();\nif (!guard.allowed) throw new Error("Blocked by HACKERA policy");`;
 
   return (
-    <div className="space-y-8">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="font-display text-xl font-semibold text-[var(--text-primary)]">
-            API & AI Guardrails
-          </h2>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Enforce real runtime rules before user prompts or API payloads reach
-            your models and backend.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-sm text-[var(--text-secondary)]">
+          Enforce runtime rules before user prompts or API payloads reach your models.
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <label
             htmlFor="protect-project-select"
             className="text-xs font-medium text-[var(--text-secondary)] whitespace-nowrap"
@@ -282,7 +276,7 @@ export function ProtectView({
             id="protect-project-select"
             value={selectedProjectId}
             onChange={(e) => setSelectedProjectId(e.target.value)}
-            className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--sea-green-dark)] focus:outline-none"
+            className="min-h-[40px] w-full sm:w-56 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--sea-green-dark)] focus:outline-none"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -296,21 +290,21 @@ export function ProtectView({
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-4 py-3 text-xs text-[var(--danger)]"
+          className="rounded-xl border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-4 py-3 text-xs text-[var(--danger)] break-words"
         >
           {error}
         </div>
       )}
 
       {loading || !policy ? (
-        <div className="glass-card rounded-2xl p-8 text-sm text-[var(--text-secondary)]">
+        <div className="glass-card rounded-xl p-6 text-sm text-[var(--text-secondary)]">
           Loading protection policy…
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleSavePolicy}
-            className="glass-card rounded-xl p-6 lg:col-span-5 space-y-5"
+            className="glass-card min-w-0 rounded-xl p-4 sm:p-5 lg:col-span-5 space-y-4"
           >
             <div className="border-b border-[var(--border)] pb-4">
               <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
@@ -390,7 +384,7 @@ export function ProtectView({
               </label>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label
                   htmlFor="max-payload-chars"
@@ -410,7 +404,7 @@ export function ProtectView({
                       maxPayloadChars: Number(e.target.value) || 16000,
                     })
                   }
-                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm tabular-nums text-[var(--text-primary)]"
+                  className="min-h-[40px] w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm tabular-nums text-[var(--text-primary)]"
                 />
               </div>
               <div>
@@ -432,7 +426,7 @@ export function ProtectView({
                       rateLimitPerMin: Number(e.target.value) || 60,
                     })
                   }
-                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm tabular-nums text-[var(--text-primary)]"
+                  className="min-h-[40px] w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm tabular-nums text-[var(--text-primary)]"
                 />
               </div>
             </div>
@@ -452,24 +446,24 @@ export function ProtectView({
                   setPolicy({ ...policy, allowedOrigins: e.target.value })
                 }
                 placeholder="https://app.example.com"
-                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                className="min-h-[40px] w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
             </div>
 
-            <div className="flex items-center justify-between pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <span className="text-xs text-[var(--success)]">{saveMsg}</span>
               <button
                 type="submit"
                 disabled={saving}
-                className="glass-btn-primary rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                className="glass-btn-primary min-h-[40px] w-full sm:w-auto rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 {saving ? 'Saving…' : 'Save rules'}
               </button>
             </div>
           </form>
 
-          <div className="space-y-6 lg:col-span-7">
-            <div className="glass-card rounded-xl p-6 space-y-4">
+          <div className="min-w-0 space-y-5 lg:col-span-7">
+            <div className="glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-4">
               <div className="flex items-center justify-between gap-4">
                 <div>
                   <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
@@ -544,7 +538,7 @@ export function ProtectView({
                     )}
                   </button>
                 </div>
-                <pre className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)]/55 p-3 font-mono text-xs text-[var(--text-primary)]">
+                <pre className="max-w-full overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)]/55 p-3 font-mono text-xs text-[var(--text-primary)]">
                   <code>{middlewareSnippet}</code>
                 </pre>
               </div>
@@ -552,15 +546,14 @@ export function ProtectView({
 
             <form
               onSubmit={handleEvaluate}
-              className="glass-card rounded-xl p-6 space-y-4"
+              className="glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-4"
             >
               <div>
                 <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
                   Evaluate a Payload Against Your Policy
                 </h3>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Runs real policy rules against your input and records an
-                  auditable protection event.
+                  Runs active policy rules and records an auditable event.
                 </p>
               </div>
 
@@ -568,7 +561,7 @@ export function ProtectView({
                 rows={3}
                 value={testPayload}
                 onChange={(e) => setTestPayload(e.target.value)}
-                placeholder="Paste a sample prompt or API JSON payload to evaluate against your active rules…"
+                placeholder="Paste a sample prompt or API JSON payload to evaluate…"
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-3 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
               />
 
@@ -576,7 +569,7 @@ export function ProtectView({
                 <button
                   type="submit"
                   disabled={evaluating || !testPayload.trim()}
-                  className="glass-btn-primary rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  className="glass-btn-primary min-h-[40px] w-full sm:w-auto rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
                 >
                   {evaluating ? 'Evaluating…' : 'Test against policy'}
                 </button>
@@ -584,7 +577,7 @@ export function ProtectView({
 
               {evalResult && (
                 <div
-                  className={`rounded-lg border p-3.5 text-xs ${
+                  className={`min-w-0 rounded-lg border p-3.5 text-xs ${
                     evalResult.decision === 'blocked'
                       ? 'border-[var(--danger)]/35 bg-[var(--danger)]/5'
                       : evalResult.decision === 'redacted'
@@ -592,7 +585,7 @@ export function ProtectView({
                         : 'border-[var(--success)]/35 bg-[var(--sea-green-soft)]/50'
                   }`}
                 >
-                  <div className="flex items-center gap-2 font-semibold">
+                  <div className="flex flex-wrap items-center gap-2 font-semibold">
                     {evalResult.decision === 'blocked' ? (
                       <ShieldAlert className="h-4 w-4 text-[var(--danger)]" />
                     ) : evalResult.decision === 'redacted' ? (
@@ -615,7 +608,7 @@ export function ProtectView({
                     </ul>
                   )}
                   {evalResult.decision !== 'blocked' && (
-                    <pre className="mt-2 overflow-x-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                    <pre className="mt-2 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
                       {evalResult.sanitizedText}
                     </pre>
                   )}
@@ -623,37 +616,29 @@ export function ProtectView({
               )}
             </form>
 
-            <div className="glass-card rounded-xl p-6">
+            <div className="glass-card min-w-0 rounded-xl p-4 sm:p-5">
               <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
                 Recorded Guard Events
               </h3>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                Only real policy evaluations and live API guard requests appear
-                here.
+                Recent policy evaluations and live API guard requests.
               </p>
 
               {events.length === 0 ? (
-                <div className="mt-6 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--surface-secondary)]/45 p-6 text-center text-sm text-[var(--text-secondary)]">
+                <div className="mt-4 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--surface-secondary)]/45 p-6 text-center text-sm text-[var(--text-secondary)]">
                   No guard events recorded for this project yet. Run a policy
                   evaluation above or connect your app to{' '}
                   <code className="font-mono text-xs">/api/v1/guard</code>.
                 </div>
               ) : (
-                <div className="mt-4 overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[var(--border)] text-[var(--text-secondary)]">
-                        <th className="py-2 pr-3 font-medium">Decision</th>
-                        <th className="py-2 pr-3 font-medium">Source</th>
-                        <th className="py-2 pr-3 font-medium">Preview</th>
-                        <th className="py-2 text-right font-medium">Time</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border)]">
-                      {events.map((ev) => (
-                        <tr key={ev.id}>
-                          <td
-                            className={`py-2.5 pr-3 font-medium capitalize ${
+                <>
+                  {/* Mobile cards */}
+                  <ul className="mt-3 divide-y divide-[var(--border)] sm:hidden">
+                    {events.map((ev) => (
+                      <li key={ev.id} className="py-2.5 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`font-semibold capitalize ${
                               ev.decision === 'blocked'
                                 ? 'text-[var(--danger)]'
                                 : ev.decision === 'redacted'
@@ -661,27 +646,68 @@ export function ProtectView({
                                   : 'text-[var(--success)]'
                             }`}
                           >
-                            {ev.decision}
-                          </td>
-                          <td className="py-2.5 pr-3 text-[var(--text-secondary)]">
-                            {ev.source === 'live_guard_api'
-                              ? 'Live API'
-                              : 'Sandbox'}
-                          </td>
-                          <td className="py-2.5 pr-3 font-mono text-[var(--text-primary)] max-w-[200px] truncate">
-                            {ev.payloadPreview}
-                          </td>
-                          <td className="py-2.5 text-right tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+                            {ev.decision} ·{' '}
+                            {ev.source === 'live_guard_api' ? 'Live API' : 'Sandbox'}
+                          </span>
+                          <span className="tabular-nums text-[var(--text-muted)]">
                             {new Date(ev.createdAt).toLocaleTimeString([], {
                               hour: '2-digit',
                               minute: '2-digit',
                             })}
-                          </td>
+                          </span>
+                        </div>
+                        <p className="font-mono text-[11px] text-[var(--text-primary)] truncate">
+                          {ev.payloadPreview}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+
+                  {/* Desktop table */}
+                  <div className="mt-4 hidden sm:block overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--border)] text-[var(--text-secondary)]">
+                          <th className="py-2 pr-3 font-medium">Decision</th>
+                          <th className="py-2 pr-3 font-medium">Source</th>
+                          <th className="py-2 pr-3 font-medium">Preview</th>
+                          <th className="py-2 text-right font-medium">Time</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border)]">
+                        {events.map((ev) => (
+                          <tr key={ev.id}>
+                            <td
+                              className={`py-2.5 pr-3 font-medium capitalize ${
+                                ev.decision === 'blocked'
+                                  ? 'text-[var(--danger)]'
+                                  : ev.decision === 'redacted'
+                                    ? 'text-[var(--warning)]'
+                                    : 'text-[var(--success)]'
+                              }`}
+                            >
+                              {ev.decision}
+                            </td>
+                            <td className="py-2.5 pr-3 text-[var(--text-secondary)]">
+                              {ev.source === 'live_guard_api'
+                                ? 'Live API'
+                                : 'Sandbox'}
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono text-[var(--text-primary)] max-w-[200px] truncate">
+                              {ev.payloadPreview}
+                            </td>
+                            <td className="py-2.5 text-right tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+                              {new Date(ev.createdAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           </div>

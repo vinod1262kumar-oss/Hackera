@@ -307,33 +307,27 @@ export function ActionCenterView({
   };
 
   return (
-    <div className="space-y-8">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="font-display text-xl font-semibold text-[var(--text-primary)]">
-            Action Center & Security Reports
-          </h2>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Inspect any GitHub repository, review before-and-after diffs, approve
-            Pull Requests manually, and export grounded security reports.
-          </p>
-        </div>
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-sm text-[var(--text-secondary)]">
+          Inspect repositories, review code diffs, approve Pull Requests, and export reports.
+        </p>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={exportingReport}
             onClick={() => handleDownloadReport('markdown')}
-            className="glass-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            className="glass-btn-secondary inline-flex min-h-[38px] flex-1 sm:flex-initial items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
           >
             <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Download Report (.md)</span>
+            <span>Report (.md)</span>
           </button>
           <button
             type="button"
             disabled={exportingReport}
             onClick={() => handleDownloadReport('json')}
-            className="glass-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            className="glass-btn-secondary inline-flex min-h-[38px] flex-1 sm:flex-initial items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 whitespace-nowrap cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Export JSON</span>
@@ -350,28 +344,27 @@ export function ActionCenterView({
         </div>
       )}
 
-      {/* Repository Inspector Form */}
-      <section className="glass-card rounded-2xl p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <section className="glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
             <GitBranch
               className="h-4 w-4 text-[var(--sea-green-dark)]"
               aria-hidden="true"
             />
-            <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
+            <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
               Inspect Repository & Prepare Fix Diffs
-            </h3>
+            </h2>
           </div>
           {integration && (
             <span className="text-xs text-[var(--text-secondary)]">
               {integration.state === 'connected' && integration.accountLogin
                 ? `Authorized as @${integration.accountLogin}`
-                : 'Public repositories can be inspected; connect GitHub in Integrations to open PRs'}
+                : 'Public repos supported; connect GitHub in Integrations for PRs'}
             </span>
           )}
         </div>
 
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
           {authorizedRepos.length > 0 && (
             <select
               aria-label="Choose authorized repository"
@@ -383,7 +376,7 @@ export function ActionCenterView({
               onChange={(e) => {
                 if (e.target.value) setRepoInput(e.target.value);
               }}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--sea-green-dark)] focus:outline-none sm:w-64"
+              className="min-h-[40px] w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--sea-green-dark)] focus:outline-none sm:w-64"
             >
               <option value="">Authorized repositories…</option>
               {authorizedRepos.map((r) => (
@@ -399,14 +392,14 @@ export function ActionCenterView({
             value={repoInput}
             onChange={(e) => setRepoInput(e.target.value)}
             placeholder="owner/repository or https://github.com/owner/repository"
-            className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
+            className="min-h-[40px] w-full flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
           />
 
           <button
             type="button"
             disabled={inspecting}
             onClick={() => handleInspect()}
-            className="glass-btn-primary inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            className="glass-btn-primary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${inspecting ? 'animate-spin' : ''}`}
@@ -419,7 +412,7 @@ export function ActionCenterView({
         {inspectError && (
           <div
             role="alert"
-            className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-3.5 py-2.5 text-xs text-[var(--danger)]"
+            className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-3.5 py-2.5 text-xs text-[var(--danger)] break-words"
           >
             {inspectError}
           </div>
@@ -428,18 +421,18 @@ export function ActionCenterView({
 
       {/* Diff Previews & Human Approval Gate */}
       {inspectResult && (
-        <section className="glass-card rounded-2xl p-6 space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4">
-            <div>
+        <section className="glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] pb-4">
+            <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs font-semibold text-[var(--sea-green-deep)]">
-                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                <span>Inspection summary for {inspectResult.project.target}</span>
+                <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="break-words">Inspection summary for {inspectResult.project.target}</span>
               </div>
               <p className="mt-1 text-xs text-[var(--text-secondary)]">
                 {inspectResult.summary}
               </p>
             </div>
-            <span className="text-xs font-medium text-[var(--text-secondary)]">
+            <span className="text-xs font-medium text-[var(--text-secondary)] tabular-nums">
               {inspectResult.outcome.findings.length} finding
               {inspectResult.outcome.findings.length === 1 ? '' : 's'} ·{' '}
               {inspectResult.proposedFixes.length} fix preview
@@ -459,7 +452,7 @@ export function ActionCenterView({
                 return (
                   <div
                     key={fix.id}
-                    className={`rounded-xl border p-4 transition-colors ${
+                    className={`min-w-0 rounded-xl border p-4 transition-colors ${
                       selected
                         ? 'border-[var(--sea-green)] bg-[var(--surface)]'
                         : 'border-[var(--border)] bg-[var(--surface-secondary)]/45 opacity-80'
@@ -470,7 +463,7 @@ export function ActionCenterView({
                         type="checkbox"
                         checked={selected}
                         onChange={() => toggleFixId(fix.id)}
-                        className="mt-1 h-4 w-4 accent-[var(--sea-green-deep)] cursor-pointer"
+                        className="mt-1 h-4 w-4 shrink-0 accent-[var(--sea-green-deep)] cursor-pointer"
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -478,7 +471,7 @@ export function ActionCenterView({
                             {fix.severity}
                           </span>
                           <span className="text-[var(--text-muted)]">·</span>
-                          <span className="font-mono text-[var(--text-secondary)]">
+                          <span className="font-mono text-[var(--text-secondary)] break-all">
                             {fix.filePath} ({fix.action})
                           </span>
                         </div>
@@ -492,7 +485,7 @@ export function ActionCenterView({
                     </label>
 
                     <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-2">
-                      <div>
+                      <div className="min-w-0">
                         <span className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
                           Before
                         </span>
@@ -500,7 +493,7 @@ export function ActionCenterView({
                           <code>{fix.beforePreview}</code>
                         </pre>
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <span className="block text-[11px] font-medium text-[var(--sea-green-deep)] mb-1">
                           After (proposed)
                         </span>
@@ -568,7 +561,7 @@ export function ActionCenterView({
                           selectedFixIds.length === 0
                         }
                         onClick={handleApproveAndCreatePr}
-                        className="glass-btn-primary inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                        className="glass-btn-primary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
                       >
                         <GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
@@ -585,7 +578,7 @@ export function ActionCenterView({
               {prError && (
                 <div
                   role="alert"
-                  className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-3.5 py-2.5 text-xs text-[var(--danger)]"
+                  className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-3.5 py-2.5 text-xs text-[var(--danger)] break-words"
                 >
                   {prError}
                 </div>
@@ -593,15 +586,15 @@ export function ActionCenterView({
 
               {lastPrResult && (
                 <div className="rounded-xl border border-[var(--success)]/35 bg-[var(--surface)] p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-2.5">
+                  <div className="flex items-start gap-2.5 min-w-0">
                     <CheckCircle2
                       className="mt-0.5 h-4 w-4 shrink-0 text-[var(--success)]"
                       aria-hidden="true"
                     />
-                    <div className="text-xs">
+                    <div className="text-xs min-w-0">
                       <p className="font-semibold text-[var(--text-primary)]">
                         Pull Request #{lastPrResult.prNumber} opened on branch{' '}
-                        <code className="font-mono">{lastPrResult.fixBranch}</code>
+                        <code className="font-mono break-all">{lastPrResult.fixBranch}</code>
                       </p>
                       <p className="mt-0.5 text-[var(--text-secondary)]">
                         Review and merge on GitHub when ready — HACKERA never
@@ -613,7 +606,7 @@ export function ActionCenterView({
                     href={lastPrResult.prUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="glass-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
+                    className="glass-btn-primary inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
                   >
                     <span>Open PR on GitHub</span>
                     <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -625,13 +618,12 @@ export function ActionCenterView({
         </section>
       )}
 
-      {/* Recorded Pull Request Actions */}
-      <section className="glass-card rounded-2xl p-6">
-        <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
+      <section className="glass-card min-w-0 rounded-xl p-4 sm:p-5">
+        <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
           Approved Pull Request History
-        </h3>
+        </h2>
         <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-          Every branch and Pull Request created with your explicit authorization.
+          Branches and Pull Requests created with your explicit authorization.
         </p>
 
         {fixRuns.length === 0 ? (

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Bot, RefreshCw, Send, Sparkles } from 'lucide-react';
+import { ArrowRight, Bot, RefreshCw, Send } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
   Finding,
@@ -27,6 +27,67 @@ const PRIORITY_BADGES: Record<'now' | 'next' | 'optional', string> = {
 
 const GUIDE_CACHE_KEY = 'hackera_ai_guide_cache_v1';
 
+const VALID_GUIDE_TABS = new Set<GuideTargetTab>([
+  'overview',
+  'agentic_auditor',
+  'projects',
+  'findings',
+  'integrations',
+  'action_center',
+  'protect',
+  'activity',
+  'profile',
+]);
+
+function normalizeGuideResult(raw: unknown): WorkspaceGuideResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawSteps = Array.isArray(obj['whatToDoNext']) ? obj['whatToDoNext'] : [];
+  const whatToDoNext = rawSteps
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const rawPriority = item['priority'];
+      const priority: 'now' | 'next' | 'optional' =
+        rawPriority === 'now' || rawPriority === 'optional' ? rawPriority : 'next';
+      const rawTab = item['targetTab'];
+      const targetTab: GuideTargetTab = VALID_GUIDE_TABS.has(rawTab as GuideTargetTab)
+        ? (rawTab as GuideTargetTab)
+        : 'overview';
+      const steps = Array.isArray(item['steps'])
+        ? item['steps'].filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      return {
+        title: typeof item['title'] === 'string' && item['title'] ? item['title'] : 'Next step',
+        priority,
+        why: typeof item['why'] === 'string' ? item['why'] : '',
+        targetTab,
+        actionLabel:
+          typeof item['actionLabel'] === 'string' && item['actionLabel']
+            ? item['actionLabel']
+            : 'Open section',
+        steps,
+      };
+    });
+
+  if (
+    typeof obj['headline'] !== 'string' &&
+    typeof obj['directAnswer'] !== 'string' &&
+    whatToDoNext.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    aiAvailable: Boolean(obj['aiAvailable']),
+    headline:
+      typeof obj['headline'] === 'string' && obj['headline']
+        ? obj['headline']
+        : 'Follow these recommended next steps for your workspace.',
+    directAnswer: typeof obj['directAnswer'] === 'string' ? obj['directAnswer'] : null,
+    whatToDoNext,
+  };
+}
+
 export function AiGuidePanel({
   projectsCount,
   githubConnected,
@@ -44,13 +105,18 @@ export function AiGuidePanel({
   const [error, setError] = useState<string | null>(null);
   const lastFetchedSignatureRef = useRef<string | null>(null);
 
+  const safeOpenFindings = useMemo(
+    () => (Array.isArray(openFindings) ? openFindings : []),
+    [openFindings],
+  );
+
   const openFindingsKey = useMemo(
     () =>
-      openFindings
+      safeOpenFindings
         .slice(0, 6)
         .map((f) => `${f.severity}:${f.title}`)
         .join('|'),
-    [openFindings],
+    [safeOpenFindings],
   );
 
   const workspaceSignature = useMemo(
@@ -76,21 +142,27 @@ export function AiGuidePanel({
             const parsed = JSON.parse(rawCached) as {
               signature?: string;
               savedAt?: number;
-              result?: WorkspaceGuideResult;
+              result?: unknown;
             };
+            const cachedGuide = normalizeGuideResult(parsed.result);
             if (
               parsed.signature === workspaceSignature &&
-              parsed.result &&
+              cachedGuide &&
+              cachedGuide.whatToDoNext.length > 0 &&
               typeof parsed.savedAt === 'number' &&
               Date.now() - parsed.savedAt < 10 * 60_000
             ) {
-              setGuide(parsed.result);
+              setGuide(cachedGuide);
               lastFetchedSignatureRef.current = workspaceSignature;
               return;
             }
           }
         } catch {
-          // ignore storage cache errors
+          try {
+            sessionStorage.removeItem(GUIDE_CACHE_KEY);
+          } catch {
+            // ignore storage errors
+          }
         }
       }
 
@@ -104,7 +176,7 @@ export function AiGuidePanel({
             githubConnected,
             githubAccountLogin,
             canCreatePullRequests,
-            openFindings: openFindings.slice(0, 10).map((f) => ({
+            openFindings: safeOpenFindings.slice(0, 10).map((f) => ({
               title: f.title,
               severity: f.severity,
               category: f.category,
@@ -117,7 +189,11 @@ export function AiGuidePanel({
             question: trimmedQ || undefined,
           }),
         });
-        setGuide(res);
+        const normalized = normalizeGuideResult(res);
+        if (!normalized) {
+          throw new Error('AI guide returned an unexpected response.');
+        }
+        setGuide(normalized);
         if (!trimmedQ) {
           lastFetchedSignatureRef.current = workspaceSignature;
           try {
@@ -126,7 +202,7 @@ export function AiGuidePanel({
               JSON.stringify({
                 signature: workspaceSignature,
                 savedAt: Date.now(),
-                result: res,
+                result: normalized,
               }),
             );
           } catch {
@@ -157,26 +233,27 @@ export function AiGuidePanel({
     setQuestion('');
   };
 
+  const guideSteps = Array.isArray(guide?.whatToDoNext) ? guide.whatToDoNext : [];
+
   return (
-    <section className="glass-card rounded-2xl p-6 space-y-5">
-      <div className="flex flex-col gap-3 border-b border-[var(--border)] pb-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-start gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--sea-green)]/30 bg-[var(--sea-green-soft)] text-[var(--sea-green-deep)]">
+    <section className="glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-4">
+      <div className="flex flex-col gap-3 border-b border-[var(--border)] pb-3.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--sea-green-deep)]">
             <Bot className="h-4.5 w-4.5" aria-hidden="true" />
           </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-2">
               <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-                HACKERA AI Guide — What to do & How to do it
+                AI Security Guide
               </h2>
-              <span className="inline-flex items-center gap-1 rounded-md border border-[var(--sea-green)]/25 bg-[var(--sea-green-soft)]/70 px-2 py-0.5 text-[11px] font-medium text-[var(--sea-green-deep)]">
-                <Sparkles className="h-3 w-3" aria-hidden="true" />
-                <span>{guide?.aiAvailable ? 'Gemini AI' : 'Guided coach'}</span>
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                · {guide?.aiAvailable ? 'Gemini AI' : 'Guided coach'}
               </span>
             </div>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
               {guide?.headline ??
-                'Analyzing your current workspace to recommend the clearest next steps…'}
+                'Analyzing your workspace for the clearest next steps…'}
             </p>
           </div>
         </div>
@@ -185,7 +262,7 @@ export function AiGuidePanel({
           type="button"
           onClick={() => fetchGuide(undefined, true)}
           disabled={loading}
-          className="glass-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+          className="glass-btn-secondary inline-flex min-h-[36px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
@@ -202,63 +279,70 @@ export function AiGuidePanel({
       )}
 
       {guide?.directAnswer && (
-        <div className="glass-sage rounded-xl p-4 text-xs leading-relaxed text-[var(--sea-green-deep)]">
-          <p className="font-semibold mb-1">Answer to your question:</p>
+        <div className="glass-sage rounded-xl p-3.5 text-xs leading-relaxed text-[var(--sea-green-deep)]">
+          <p className="font-semibold mb-1">Answer:</p>
           <p className="text-[var(--text-primary)]">{guide.directAnswer}</p>
         </div>
       )}
 
-      {guide && guide.whatToDoNext.length > 0 && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {guide.whatToDoNext.map((item, idx) => (
-            <div
-              key={idx}
-              className="rounded-xl border border-[var(--border)] bg-[var(--surface)]/90 p-4 flex flex-col justify-between gap-3"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase ${PRIORITY_BADGES[item.priority]}`}
-                  >
-                    {item.priority === 'now'
-                      ? 'Do first'
-                      : item.priority === 'next'
-                        ? 'Do next'
-                        : 'Optional'}
-                  </span>
+      {guideSteps.length > 0 && (
+        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          {guideSteps.map((item, idx) => {
+            const itemSteps = Array.isArray(item.steps) ? item.steps : [];
+            const badgeClass =
+              PRIORITY_BADGES[item.priority] ?? PRIORITY_BADGES.next;
+            return (
+              <div
+                key={idx}
+                className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--surface)]/95 p-4 flex flex-col justify-between gap-3"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase ${badgeClass}`}
+                    >
+                      {item.priority === 'now'
+                        ? 'Do first'
+                        : item.priority === 'next'
+                          ? 'Do next'
+                          : 'Optional'}
+                    </span>
+                  </div>
+                  <h3 className="mt-2 font-display text-sm font-semibold text-[var(--text-primary)]">
+                    {item.title}
+                  </h3>
+                  {item.why && (
+                    <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                      {item.why}
+                    </p>
+                  )}
+                  {itemSteps.length > 0 && (
+                    <ol className="mt-2.5 space-y-1.5 text-xs text-[var(--text-primary)]">
+                      {itemSteps.map((step, sIdx) => (
+                        <li key={sIdx} className="flex items-start gap-2">
+                          <span className="tabular-nums font-semibold text-[var(--sea-green-deep)] shrink-0">
+                            {sIdx + 1}.
+                          </span>
+                          <span className="leading-relaxed">{step}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
                 </div>
-                <h3 className="mt-2 font-display text-sm font-semibold text-[var(--text-primary)]">
-                  {item.title}
-                </h3>
-                {item.why && (
-                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                    {item.why}
-                  </p>
-                )}
-                <ol className="mt-3 space-y-1.5 text-xs text-[var(--text-primary)]">
-                  {item.steps.map((step, sIdx) => (
-                    <li key={sIdx} className="flex items-start gap-2">
-                      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--sea-green-soft)] text-[10px] font-bold text-[var(--sea-green-deep)]">
-                        {sIdx + 1}
-                      </span>
-                      <span className="leading-relaxed">{step}</span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
 
-              <div className="pt-2">
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab(item.targetTab)}
-                  className="glass-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer"
-                >
-                  <span>{item.actionLabel}</span>
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab(item.targetTab)}
+                    className="glass-btn-primary inline-flex min-h-[38px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    <span>{item.actionLabel}</span>
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -267,13 +351,13 @@ export function AiGuidePanel({
           type="text"
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
-          placeholder="Ask HACKERA AI anything (e.g. 'How do I fix missing CSP headers?' or 'How do I approve a GitHub PR?')…"
-          className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
+          placeholder="Ask HACKERA AI (e.g. 'How do I fix missing CSP headers?')…"
+          className="min-h-[40px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
         />
         <button
           type="submit"
           disabled={loading || !question.trim()}
-          className="glass-btn-primary inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
+          className="glass-btn-primary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
         >
           <Send className="h-3.5 w-3.5" aria-hidden="true" />
           <span>{loading ? 'Thinking…' : 'Ask AI Guide'}</span>

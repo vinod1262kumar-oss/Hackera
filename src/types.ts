@@ -153,6 +153,9 @@ export interface GitHubIntegrationStatus {
   canCreatePullRequests: boolean;
   tokenExpiresAt: string | null;
   lastError: string | null;
+  lastErrorCategory?: string | null;
+  lastErrorStep?: string | null;
+  lastCorrelationId?: string | null;
   lastVerifiedAt: string | null;
   revokedAt: string | null;
   updatedAt: string | null;
@@ -163,8 +166,14 @@ export interface SystemCapabilities {
   aiConfigured: boolean;
   aiProvider: string;
   githubAppConfigured: boolean;
+  githubAppOAuthConfigured?: boolean;
   githubOAuthConfigured?: boolean;
   githubConfigured?: boolean;
+  githubAppSlugValid?: boolean;
+  githubAppSlugError?: string | null;
+  githubAppIdError?: string | null;
+  githubAppClientIdError?: string | null;
+  githubAppPrivateKeyError?: string | null;
   githubCallbackUrl: string;
   githubAppCallbackUrl?: string;
   githubOAuthCallbackUrl?: string;

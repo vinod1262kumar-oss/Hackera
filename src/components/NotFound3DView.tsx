@@ -493,45 +493,37 @@ export function NotFound3DView({
   const detailText = errorMessage || requestedPath;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#FFFFFF] text-[var(--text-primary)]">
+    <div className="relative h-[100dvh] w-full overflow-hidden bg-[#FFFFFF] text-[var(--text-primary)]">
       <div ref={mountRef} className="absolute inset-0 h-full w-full" />
 
       {contextLost && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#FFFFFF] p-6">
-          <div className="max-w-md rounded-2xl border border-[#D1DDD8] bg-white/95 p-8 text-center shadow-lg">
-            <p className="font-display text-5xl font-bold text-[#155240]">
+        <div className="absolute inset-0 flex items-center justify-center bg-[#FFFFFF] p-4 sm:p-6">
+          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[#FFFFFF] p-6 text-center shadow-sm">
+            <p className="font-display text-4xl font-bold text-[#25251F]">
               404
             </p>
             <p className="mt-2 text-sm font-medium text-[#25251F]">
               {badgeLabel}
             </p>
-            <p className="mt-2 text-xs text-[var(--text-secondary)]">
+            <p className="mt-2 break-words text-xs text-[var(--text-secondary)]">
               {detailText}
             </p>
           </div>
         </div>
       )}
 
-      <header className="pointer-events-none absolute top-0 right-0 left-0 z-10 flex items-center justify-between gap-4 p-5 sm:p-7">
-        <div
-          className="pointer-events-auto rounded-xl border border-[#D1DDD8] px-4 py-2.5"
-          style={{
-            background:
-              'linear-gradient(180deg, rgba(255,255,255,0.94) 0%, rgba(232,243,239,0.88) 100%)',
-            boxShadow:
-              '0 8px 24px rgba(21, 82, 64, 0.08), inset 0 1px 0 rgba(255,255,255,0.95)',
-          }}
-        >
-          <div className="flex items-center gap-2.5 text-xs">
+      <header className="pointer-events-none absolute top-0 right-0 left-0 z-10 flex flex-col items-start justify-between gap-3 p-4 sm:flex-row sm:items-center sm:p-6">
+        <div className="pointer-events-auto max-w-full rounded-xl border border-[var(--border)] bg-[#FFFFFF]/92 px-3.5 py-2.5 shadow-xs backdrop-blur-md">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="font-display font-bold tracking-tight text-[#25251F]">
               HACKERA
             </span>
-            <span className="text-[#848A82]" aria-hidden="true">
+            <span className="text-[var(--text-muted)]" aria-hidden="true">
               ·
             </span>
-            <span className="font-medium text-[#1F6E58]">{badgeLabel}</span>
+            <span className="font-medium text-[var(--olive-dark)]">{badgeLabel}</span>
           </div>
-          <p className="mt-0.5 max-w-sm truncate font-mono text-[11px] text-[#5B615A]">
+          <p className="mt-0.5 max-w-[260px] truncate font-mono text-[11px] text-[var(--text-secondary)] sm:max-w-sm">
             {detailText}
           </p>
         </div>
@@ -539,7 +531,7 @@ export function NotFound3DView({
         <button
           type="button"
           onClick={onReturnHome}
-          className="pointer-events-auto glass-btn-webgl inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-medium whitespace-nowrap cursor-pointer"
+          className="pointer-events-auto glass-btn-webgl inline-flex min-h-[40px] items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           <span>{returnLabel}</span>

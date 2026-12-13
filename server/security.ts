@@ -113,9 +113,27 @@ export function decryptSecret(payload: string): string {
   return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
 
+export interface VerifiedOAuthState {
+  uid: string;
+  scopeMode?: 'public' | 'full';
+  provider?: 'oauth' | 'github_app' | 'github_oauth';
+  redirectUri?: string;
+}
+
+export type OAuthStateFailureReason =
+  | 'missing'
+  | 'malformed'
+  | 'invalid_signature'
+  | 'expired'
+  | 'invalid_payload';
+
 export function signOAuthState(
   uid: string,
-  extra?: { scopeMode?: 'public' | 'full'; provider?: 'oauth' | 'github_app' | 'github_oauth' },
+  extra?: {
+    scopeMode?: 'public' | 'full';
+    provider?: 'oauth' | 'github_app' | 'github_oauth';
+    redirectUri?: string;
+  },
 ): string {
   const payload = {
     uid,
@@ -123,6 +141,7 @@ export function signOAuthState(
     ts: Date.now(),
     ...(extra?.scopeMode ? { scopeMode: extra.scopeMode } : {}),
     ...(extra?.provider ? { provider: extra.provider } : {}),
+    ...(extra?.redirectUri ? { redirectUri: extra.redirectUri } : {}),
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -132,13 +151,16 @@ export function signOAuthState(
   return `${encoded}.${sig}`;
 }
 
-export function verifyOAuthState(state: string): {
-  uid: string;
-  scopeMode?: 'public' | 'full';
-  provider?: 'oauth' | 'github_app' | 'github_oauth';
-} | null {
+export function verifyOAuthStateDetailed(state: string | undefined | null):
+  | { valid: true; data: VerifiedOAuthState }
+  | { valid: false; reason: OAuthStateFailureReason } {
+  if (!state || typeof state !== 'string') {
+    return { valid: false, reason: 'missing' };
+  }
   const parts = state.split('.');
-  if (parts.length !== 2) return null;
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { valid: false, reason: 'malformed' };
+  }
   const [encoded, sig] = parts;
   const expectedSig = crypto
     .createHmac('sha256', getEncryptionKey())
@@ -147,7 +169,7 @@ export function verifyOAuthState(state: string): {
   const a = Buffer.from(sig, 'utf8');
   const b = Buffer.from(expectedSig, 'utf8');
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return null;
+    return { valid: false, reason: 'invalid_signature' };
   }
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
@@ -155,21 +177,31 @@ export function verifyOAuthState(state: string): {
       ts?: number;
       scopeMode?: 'public' | 'full';
       provider?: 'oauth' | 'github_app' | 'github_oauth';
+      redirectUri?: string;
     };
     if (typeof parsed.uid !== 'string' || !parsed.uid || typeof parsed.ts !== 'number') {
-      return null;
+      return { valid: false, reason: 'invalid_payload' };
     }
     if (Date.now() - parsed.ts > 15 * 60 * 1000) {
-      return null;
+      return { valid: false, reason: 'expired' };
     }
     return {
-      uid: parsed.uid,
-      scopeMode: parsed.scopeMode,
-      provider: parsed.provider,
+      valid: true,
+      data: {
+        uid: parsed.uid,
+        scopeMode: parsed.scopeMode,
+        provider: parsed.provider,
+        redirectUri: typeof parsed.redirectUri === 'string' ? parsed.redirectUri : undefined,
+      },
     };
   } catch {
-    return null;
+    return { valid: false, reason: 'invalid_payload' };
   }
+}
+
+export function verifyOAuthState(state: string): VerifiedOAuthState | null {
+  const checked = verifyOAuthStateDetailed(state);
+  return checked.valid ? checked.data : null;
 }
 
 export function recordServerAudit(

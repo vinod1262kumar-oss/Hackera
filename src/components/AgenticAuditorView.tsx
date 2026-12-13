@@ -283,6 +283,7 @@ export function AgenticAuditorView({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFindingKey, setSelectedFindingKey] = useState<string | null>(null);
   const [showFullReport, setShowFullReport] = useState(false);
+  const [showStepsDetail, setShowStepsDetail] = useState(false);
 
   // Direct GitHub correction option & review state
   const [autoPrepareGithubFixes, setAutoPrepareGithubFixes] = useState(true);
@@ -733,46 +734,46 @@ export function AgenticAuditorView({
   return (
     <div className="space-y-6">
       {/* Target Selection & Launch Card */}
-      <section className="no-print glass-card rounded-2xl p-6 space-y-5">
+      <section className="no-print glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-[var(--border)] pb-4">
-          <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--sea-green)]/35 bg-[var(--sea-green-soft)] text-[var(--sea-green-deep)]">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--sea-green-deep)]">
               <Bot className="h-4.5 w-4.5" aria-hidden="true" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-                HACKERA Agentic Website & Application Auditor
+                Target Configuration
               </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                Executes safe, evidence-backed checks on a public website URL or authorized GitHub repository, deduplicates verified findings, and explains fixes with Gemini.
+                Run non-destructive security checks on a public URL or GitHub repository.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 rounded-xl bg-[var(--surface-secondary)] p-1 shrink-0">
+          <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 rounded-xl bg-[var(--surface-secondary)] p-1 shrink-0">
             <button
               type="button"
               onClick={() => setTargetType('website')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer ${
+              className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
                 targetType === 'website'
                   ? 'bg-[var(--surface)] text-[var(--sea-green-deep)] shadow-sm'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Public Website URL</span>
+              <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Website URL</span>
             </button>
             <button
               type="button"
               onClick={() => setTargetType('github')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer ${
+              className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
                 targetType === 'github'
                   ? 'bg-[var(--surface)] text-[var(--sea-green-deep)] shadow-sm'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>GitHub Repository</span>
+              <GitBranch className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>GitHub Repo</span>
             </button>
           </div>
         </div>
@@ -979,22 +980,22 @@ export function AgenticAuditorView({
         )}
 
         {errorMsg && (
-          <div className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-4 py-2.5 text-xs text-[var(--danger)]">
+          <div className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/5 px-4 py-2.5 text-xs text-[var(--danger)] break-words">
             {errorMsg}
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           <p className="text-xs text-[var(--text-muted)]">
-            Safe, non-destructive mode: SSRF blocked, secrets redacted, no arbitrary repo code execution.
+            Safe, non-destructive mode: SSRF blocked, secrets redacted, no arbitrary repo execution.
           </p>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center w-full sm:w-auto">
             {latestAudit && (
               <button
                 type="button"
                 onClick={() => runAudit(latestAudit.targetType, latestAudit.target)}
                 disabled={running}
-                className="glass-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                className="glass-btn-secondary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${running ? 'animate-spin' : ''}`}
@@ -1007,86 +1008,102 @@ export function AgenticAuditorView({
               type="button"
               onClick={() => runAudit()}
               disabled={running}
-              className="glass-btn-primary inline-flex items-center gap-1.5 rounded-lg px-5 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              className="glass-btn-primary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-5 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{running ? 'Running 10-step agentic audit…' : 'Start Agentic Audit'}</span>
+              <span>{running ? 'Running 10-step audit…' : 'Start Agentic Audit'}</span>
             </button>
           </div>
         </div>
       </section>
 
-      {/* Live 10-Step Workflow Progress */}
+      {/* Live 10-Step Workflow Progress (expanded while running, collapsible summary after) */}
       {(running || latestAudit) && (
-        <section className="no-print glass-card rounded-2xl p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
-            <div>
+        <section className="no-print glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-3">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
               <h3 className="font-display text-sm font-semibold text-[var(--text-primary)]">
-                Agentic Orchestration Workflow
+                Audit Pipeline
               </h3>
               <p className="text-xs text-[var(--text-secondary)]">
                 {running
                   ? `Executing step ${livePhaseIdx + 1} of 10…`
-                  : `Completed Audit ${latestAudit?.auditId} in ${latestAudit?.durationMs ?? 0} ms`}
+                  : `Completed ${latestAudit?.auditId} in ${latestAudit?.durationMs ?? 0} ms · ${latestAudit?.checksRun ?? 0} checks executed`}
               </p>
             </div>
-            {latestAudit && (
-              <span className="text-xs tabular-nums text-[var(--sea-green-deep)] font-medium">
-                {latestAudit.checksRun} checks executed · {latestAudit.findings.length} finding(s)
-              </span>
+            {!running && latestAudit && (
+              <button
+                type="button"
+                onClick={() => setShowStepsDetail((v) => !v)}
+                className="glass-btn-secondary inline-flex min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium cursor-pointer shrink-0"
+              >
+                {showStepsDetail ? (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Hide 10 steps</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Show 10 steps</span>
+                  </>
+                )}
+              </button>
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-            {running
-              ? AGENT_PIPELINE_LABELS.map((label, idx) => {
-                  const done = idx < livePhaseIdx;
-                  const active = idx === livePhaseIdx;
-                  return (
-                    <div
-                      key={label}
-                      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
-                        active
-                          ? 'border-[var(--sea-green)] bg-[var(--sea-green-soft)]/70 text-[var(--sea-green-deep)]'
-                          : done
-                            ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)]'
-                            : 'border-[var(--border)] bg-[var(--surface)]/50 text-[var(--text-muted)]'
-                      }`}
-                    >
-                      <span className="font-medium">{label}</span>
-                      <span className="tabular-nums">
-                        {done ? 'Done' : active ? 'Running…' : 'Pending'}
-                      </span>
-                    </div>
-                  );
-                })
-              : latestAudit?.steps.map((step) => (
-                  <div
-                    key={step.stepNumber}
-                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)]/90 px-3.5 py-2.5 text-xs space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--text-primary)]">
-                        {step.stepNumber}. {step.title}
-                      </span>
-                      <span
-                        className={`font-medium capitalize tabular-nums ${
-                          step.status === 'completed'
-                            ? 'text-[var(--success)]'
-                            : step.status === 'failed'
-                              ? 'text-[var(--danger)]'
-                              : 'text-[var(--warning)]'
+          {(running || showStepsDetail) && (
+            <div className="grid grid-cols-1 gap-2 border-t border-[var(--border)] pt-3 md:grid-cols-2">
+              {running
+                ? AGENT_PIPELINE_LABELS.map((label, idx) => {
+                    const done = idx < livePhaseIdx;
+                    const active = idx === livePhaseIdx;
+                    return (
+                      <div
+                        key={label}
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                          active
+                            ? 'border-[var(--sea-green)] bg-[var(--sea-green-soft)]/70 text-[var(--sea-green-deep)]'
+                            : done
+                              ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)]'
+                              : 'border-[var(--border)] bg-[var(--surface)]/50 text-[var(--text-muted)]'
                         }`}
                       >
-                        {step.status} · {step.durationMs}ms
-                      </span>
+                        <span className="font-medium truncate">{label}</span>
+                        <span className="tabular-nums shrink-0">
+                          {done ? 'Done' : active ? 'Running…' : 'Pending'}
+                        </span>
+                      </div>
+                    );
+                  })
+                : latestAudit?.steps.map((step) => (
+                    <div
+                      key={step.stepNumber}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)]/90 px-3.5 py-2.5 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {step.stepNumber}. {step.title}
+                        </span>
+                        <span
+                          className={`font-medium capitalize tabular-nums shrink-0 ${
+                            step.status === 'completed'
+                              ? 'text-[var(--success)]'
+                              : step.status === 'failed'
+                                ? 'text-[var(--danger)]'
+                                : 'text-[var(--warning)]'
+                          }`}
+                        >
+                          {step.status} · {step.durationMs}ms
+                        </span>
+                      </div>
+                      <p className="text-[var(--text-secondary)] leading-relaxed">
+                        {step.detail}
+                      </p>
                     </div>
-                    <p className="text-[var(--text-secondary)] leading-relaxed">
-                      {step.detail}
-                    </p>
-                  </div>
-                ))}
-          </div>
+                  ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -1094,9 +1111,9 @@ export function AgenticAuditorView({
       {latestAudit && (
         <>
           {/* Summary & Rescan Comparison Strip */}
-          <section className="no-print glass-card rounded-2xl p-6 space-y-5">
+          <section className="no-print glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-5">
             <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between border-b border-[var(--border)] pb-4">
-              <div className="space-y-1">
+              <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
                   <span className="font-mono text-[var(--sea-green-deep)] font-semibold">
                     {latestAudit.auditId}
@@ -1108,7 +1125,7 @@ export function AgenticAuditorView({
                     {new Date(latestAudit.completedAt).toLocaleString()}
                   </span>
                 </div>
-                <h3 className="font-display text-lg font-semibold text-[var(--text-primary)]">
+                <h3 className="font-display text-lg font-semibold text-[var(--text-primary)] break-words">
                   {latestAudit.targetName}
                 </h3>
                 <p className="text-sm leading-relaxed text-[var(--text-secondary)] max-w-3xl">
@@ -1199,7 +1216,7 @@ export function AgenticAuditorView({
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
-                  <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                  <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
                     <p className="font-semibold text-[var(--success)] mb-1.5">
                       Resolved ({comparison.resolved.length})
                     </p>
@@ -1215,7 +1232,7 @@ export function AgenticAuditorView({
                       </ul>
                     )}
                   </div>
-                  <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                  <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
                     <p className="font-semibold text-[var(--danger)] mb-1.5">
                       Newly detected ({comparison.newlyDetected.length})
                     </p>
@@ -1231,7 +1248,7 @@ export function AgenticAuditorView({
                       </ul>
                     )}
                   </div>
-                  <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                  <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
                     <p className="font-semibold text-[var(--text-secondary)] mb-1.5">
                       Unchanged ({comparison.unchanged.length})
                     </p>
@@ -1254,7 +1271,7 @@ export function AgenticAuditorView({
 
           {/* Direct GitHub Problem Correction Panel (via connected GitHub integration) */}
           {latestAudit.targetType === 'github' && latestAudit.connectionVerified && (
-            <section className="no-print glass-card rounded-2xl p-6 space-y-4 border border-[var(--sea-green)]/35">
+            <section className="no-print glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-4 border border-[var(--sea-green)]/35">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-[var(--border)] pb-3">
                 <div className="flex items-start gap-2.5">
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--sea-green)]/35 bg-[var(--sea-green-soft)] text-[var(--sea-green-deep)]">
@@ -1408,7 +1425,7 @@ export function AgenticAuditorView({
 
                         {expanded && (
                           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 text-[11px] font-mono">
-                            <div className="rounded-lg border border-[var(--danger)]/25 bg-[var(--danger)]/5 p-2.5 overflow-x-auto">
+                            <div className="min-w-0 rounded-lg border border-[var(--danger)]/25 bg-[var(--danger)]/5 p-2.5 overflow-x-auto">
                               <p className="font-sans text-[11px] font-semibold text-[var(--danger)] mb-1">
                                 Before
                               </p>
@@ -1416,7 +1433,7 @@ export function AgenticAuditorView({
                                 {fix.beforePreview || '(New file)'}
                               </pre>
                             </div>
-                            <div className="rounded-lg border border-[var(--success)]/25 bg-[var(--success)]/5 p-2.5 overflow-x-auto">
+                            <div className="min-w-0 rounded-lg border border-[var(--success)]/25 bg-[var(--success)]/5 p-2.5 overflow-x-auto">
                               <p className="font-sans text-[11px] font-semibold text-[var(--success)] mb-1">
                                 After (Proposed Correction)
                               </p>
@@ -1451,7 +1468,7 @@ export function AgenticAuditorView({
                         selectedFixIds.length === 0 ||
                         !latestAudit.githubFixContext?.canCreatePullRequests
                       }
-                      className="glass-btn-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="glass-btn-primary inline-flex min-h-[40px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
@@ -1468,15 +1485,15 @@ export function AgenticAuditorView({
 
           {/* Findings Dashboard + FindingDetailPanel Split */}
           <section className="no-print space-y-4">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+              <div className="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center">
                 <select
                   aria-label="Filter by severity"
                   value={severityFilter}
                   onChange={(e) =>
                     setSeverityFilter(e.target.value as 'all' | FindingSeverity)
                   }
-                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                  className="min-h-[38px] w-full sm:w-auto rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
                 >
                   <option value="all">All severities</option>
                   <option value="critical">Critical</option>
@@ -1490,7 +1507,7 @@ export function AgenticAuditorView({
                   aria-label="Filter by category"
                   value={categoryFilter}
                   onChange={(e) => setCategoryFilter(e.target.value)}
-                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                  className="min-h-[38px] w-full sm:w-auto rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
                 >
                   <option value="all">All categories</option>
                   {categories.map((cat) => (
@@ -1506,7 +1523,7 @@ export function AgenticAuditorView({
                   onChange={(e) =>
                     setStatusFilter(e.target.value as 'all' | FindingStatus)
                   }
-                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                  className="min-h-[38px] w-full sm:w-auto rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
                 >
                   <option value="all">All statuses</option>
                   <option value="open">Open</option>
@@ -1521,12 +1538,12 @@ export function AgenticAuditorView({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search findings, files, evidence…"
-                className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
+                className="min-h-[38px] w-full lg:w-64 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--sea-green-dark)] focus:outline-none"
               />
             </div>
 
             {filteredFindings.length === 0 ? (
-              <div className="glass-card rounded-2xl p-8 text-center">
+              <div className="glass-card rounded-xl p-8 text-center">
                 <CheckCircle2
                   className="mx-auto h-7 w-7 text-[var(--success)]"
                   aria-hidden="true"
@@ -1543,8 +1560,8 @@ export function AgenticAuditorView({
                 </p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-                <div className="space-y-2.5 lg:col-span-5">
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+                <div className="min-w-0 space-y-2.5 lg:col-span-5">
                   {filteredFindings.map((item) => {
                     const selected = activeFinding?.ruleKey === item.ruleKey;
                     return (
@@ -1559,7 +1576,7 @@ export function AgenticAuditorView({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className={`font-semibold capitalize ${SEVERITY_COLOR[item.severity]}`}>
                               {item.severity}
                             </span>
@@ -1575,11 +1592,11 @@ export function AgenticAuditorView({
                             )}
                           </div>
                           <span
-                            className={
+                            className={`shrink-0 ${
                               item.status === 'verified_resolved'
                                 ? 'font-medium text-[var(--success)]'
                                 : 'text-[var(--text-muted)]'
-                            }
+                            }`}
                           >
                             {item.status.replace('_', ' ')}
                           </span>
@@ -1598,7 +1615,7 @@ export function AgenticAuditorView({
                   })}
                 </div>
 
-                <div className="lg:col-span-7 space-y-3">
+                <div className="min-w-0 lg:col-span-7 space-y-3">
                   {activeFinding &&
                     latestAudit.targetType === 'github' &&
                     latestAudit.connectionVerified &&
@@ -1611,10 +1628,10 @@ export function AgenticAuditorView({
                         `${pf.filePath}` === activeFinding.affectedLocation?.replace(/:\d+$/, ''),
                     ) && (
                       <div className="glass-card rounded-xl border border-[var(--sea-green)]/30 p-3.5 flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs text-[var(--text-secondary)]">
+                        <div className="min-w-0 text-xs text-[var(--text-secondary)]">
                           <strong className="text-[var(--sea-green-deep)]">
                             Need a direct code patch for{' '}
-                            <span className="font-mono">
+                            <span className="font-mono break-all">
                               {activeFinding.affectedLocation.replace(/:\d+$/, '')}
                             </span>
                             ?
@@ -1625,7 +1642,7 @@ export function AgenticAuditorView({
                           type="button"
                           onClick={() => handlePrepareFindingPatch(activeFinding)}
                           disabled={patchingRuleKey !== null}
-                          className="glass-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                          className="glass-btn-primary inline-flex min-h-[38px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-60 whitespace-nowrap cursor-pointer"
                         >
                           <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>
@@ -1650,7 +1667,7 @@ export function AgenticAuditorView({
           </section>
 
           {/* Professional Audit Report Section (Screen toggle + Always visible when printing) */}
-          <section className="glass-card rounded-2xl p-6 space-y-5">
+          <section className="glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-5">
             <div className="no-print flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
               <div>
                 <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
@@ -1774,7 +1791,7 @@ export function AgenticAuditorView({
 
       {/* Recent Saved Agentic Audits History */}
       {!running && pastAgenticAssessments.length > 0 && (
-        <section className="no-print glass-card rounded-2xl p-6 space-y-3">
+        <section className="no-print glass-card min-w-0 rounded-xl p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="font-display text-sm font-semibold text-[var(--text-primary)]">
               Saved Agentic Audit History

@@ -563,21 +563,74 @@ describe('HACKERA Security & Scanner Engine', () => {
       }
     });
 
-    it('handles direct installation callbacks and links installation ID securely', async () => {
-      const testUid = 'user_test_link_inst_1';
-      await markGithubConnecting(testUid);
+    it('rejects unverified installation callbacks and verifies valid installations with GitHub API', async () => {
+      const unverifiedUid = 'user_test_unverified_inst_1';
+      await markGithubConnecting(unverifiedUid);
 
-      const linkRes = await linkGithubInstallation({
+      const rejected = await linkGithubInstallation({
         installationId: '9922001',
-        uid: testUid,
+        uid: unverifiedUid,
       });
+      expect(rejected.linked).toBe(false);
+      expect(rejected.state).toBe('connection_failed');
 
-      expect(linkRes.linked).toBe(true);
-      expect(linkRes.uid).toBe(testUid);
+      const originalFetch = globalThis.fetch;
+      const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+      const pemKey = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+      process.env['GITHUB_APP_ID'] = '54321';
+      process.env['GITHUB_APP_PRIVATE_KEY'] = pemKey;
 
-      const status = await getSanitizedIntegrationStatus(testUid);
-      expect(status.installationId).toBe('9922001');
-      expect(status.manageInstallationUrl).toContain('9922001');
+      try {
+        globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+          if (String(url).includes('/app/installations/9922001/access_tokens')) {
+            return {
+              ok: true,
+              json: async () => ({
+                token: 'ghs_verified_token_9922001',
+                expires_at: '2026-12-14T00:00:00Z',
+                permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+              }),
+            } as unknown as Response;
+          }
+          if (String(url).includes('/app/installations/9922001')) {
+            return {
+              ok: true,
+              json: async () => ({
+                id: 9922001,
+                app_slug: 'hackera-v2',
+                account: { login: 'verifieduser', avatar_url: 'https://example.com/a.png' },
+                permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+              }),
+            } as unknown as Response;
+          }
+          if (String(url).includes('/installation/repositories')) {
+            return {
+              ok: true,
+              headers: new Headers(),
+              json: async () => ({ repositories: [] }),
+            } as unknown as Response;
+          }
+          return { ok: false, status: 404 } as unknown as Response;
+        });
+
+        const testUid = 'user_test_link_inst_1';
+        await markGithubConnecting(testUid);
+        const linkRes = await linkGithubInstallation({
+          installationId: '9922001',
+          uid: testUid,
+        });
+
+        expect(linkRes.linked).toBe(true);
+        expect(linkRes.uid).toBe(testUid);
+
+        const status = await getSanitizedIntegrationStatus(testUid);
+        expect(status.installationId).toBe('9922001');
+        expect(status.manageInstallationUrl).toContain('9922001');
+      } finally {
+        globalThis.fetch = originalFetch;
+        delete process.env['GITHUB_APP_ID'];
+        delete process.env['GITHUB_APP_PRIVATE_KEY'];
+      }
     });
 
     it('handles authorization failures gracefully and updates integration state', async () => {

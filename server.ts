@@ -20,18 +20,27 @@ import {
   runAiDeepCodeAudit,
 } from './server/aiAnalyzer.ts';
 import {
+  cancelGithubConnecting,
   completeGithubAppAuthorization,
   disconnectGithubIntegration,
   getGithubAppConfig,
   getSanitizedIntegrationStatus,
   getValidGithubAccessToken,
-  linkGithubInstallation,
+  inspectGithubAppUserAuthorization,
   listAuthorizedRepositories,
   markGithubConnecting,
   markGithubConnectionFailed,
   updateSelectedRepositories,
   verifyAndLinkGithubInstallation,
 } from './server/credential-manager.ts';
+import {
+  GithubIntegrationError,
+  createCorrelationId,
+  extractGithubErrorInfo,
+  formatStepLabel,
+  logGithubDiag,
+  sanitizeGithubDiagnosticMessage,
+} from './server/github-diagnostics.ts';
 import {
   applyImportantRepoFixes,
   parseRepoSlug,
@@ -67,11 +76,11 @@ import {
   consumeOAuthState,
   createOAuthState,
   deleteSessionToken,
-  getAppUrl,
   getRedirectUri,
   getSessionInfo,
   isAllowedRequestOrigin,
   renderOAuthCallbackHtml,
+  resolveRequestAppUrl,
   saveSessionToken,
 } from './server/oauthHelpers.ts';
 import {
@@ -97,7 +106,7 @@ import {
   signOAuthState,
   validateBranchName,
   validateRepoFilePath,
-  verifyOAuthState,
+  verifyOAuthStateDetailed,
 } from './server/security.ts';
 
 const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
@@ -117,6 +126,14 @@ const STATE_COOKIE_BASE = {
   path: '/auth/callback',
 };
 
+const INSTALL_BIND_COOKIE_NAME = 'hackera_gh_install_uid';
+const INSTALL_BIND_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/api',
+};
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -130,8 +147,9 @@ function safeInlineJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, '\\u003c');
 }
 
-function buildCapabilities() {
+function buildCapabilities(req?: express.Request) {
   const ghConfig = getGithubAppConfig();
+  const appBaseUrl = resolveRequestAppUrl(req);
   const callbackPath = ghConfig.appConfigured
     ? '/api/integrations/github/callback'
     : '/auth/callback';
@@ -140,11 +158,17 @@ function buildCapabilities() {
     aiConfigured: isAiConfigured(),
     aiProvider: 'Google Gemini (HACKERA Managed)',
     githubAppConfigured: ghConfig.appConfigured,
+    githubAppOAuthConfigured: Boolean(ghConfig.appClientId && ghConfig.appClientSecret),
     githubOAuthConfigured: ghConfig.oauthConfigured,
     githubConfigured: ghConfig.configured,
-    githubCallbackUrl: `${getAppUrl()}${callbackPath}`,
-    githubAppCallbackUrl: `${getAppUrl()}/api/integrations/github/callback`,
-    githubOAuthCallbackUrl: `${getAppUrl()}/auth/callback`,
+    githubAppSlugValid: ghConfig.appSlugValid,
+    githubAppSlugError: ghConfig.appSlugError,
+    githubAppIdError: ghConfig.appIdError,
+    githubAppClientIdError: ghConfig.appClientIdError,
+    githubAppPrivateKeyError: ghConfig.appPrivateKeyError,
+    githubCallbackUrl: `${appBaseUrl}${callbackPath}`,
+    githubAppCallbackUrl: `${appBaseUrl}/api/integrations/github/callback`,
+    githubOAuthCallbackUrl: `${appBaseUrl}/auth/callback`,
   };
 }
 
@@ -224,8 +248,8 @@ export function createApp() {
   });
 
   // System capabilities for signed-in users
-  app.get('/api/system/capabilities', requireFirebaseAuth, (_req, res) => {
-    res.json(buildCapabilities());
+  app.get('/api/system/capabilities', requireFirebaseAuth, (req, res) => {
+    res.json(buildCapabilities(req));
   });
 
   // =========================================================================
@@ -318,7 +342,7 @@ export function createApp() {
 
     const params = new URLSearchParams({
       client_id: clientId,
-      redirect_uri: getRedirectUri('/auth/callback'),
+      redirect_uri: getRedirectUri('/auth/callback', req),
       response_type: 'code',
       scope,
       state,
@@ -358,7 +382,7 @@ export function createApp() {
           client_id: process.env['GITHUB_CLIENT_ID'] || '',
           client_secret: process.env['GITHUB_CLIENT_SECRET'] || '',
           code,
-          redirect_uri: getRedirectUri('/auth/callback'),
+          redirect_uri: getRedirectUri('/auth/callback', req),
         }),
         signal: AbortSignal.timeout(10_000),
       });
@@ -431,7 +455,7 @@ export function createApp() {
 
   // 4. GitHub OAuth disconnect with strict Origin CSRF check
   app.post('/api/auth/logout', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
+    if (!isAllowedRequestOrigin(req.headers.origin, req)) {
       recordServerAudit(req.user!.uid, 'github.oauth.logout', 'session', 'denied', 'Invalid origin header');
       res.status(403).json({ error: 'Forbidden origin' });
       return;
@@ -491,9 +515,17 @@ export function createApp() {
         const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
         const session = getSessionInfo(sid);
         const integration = await getSanitizedIntegrationStatus(req.user!.uid, session);
+
+        // Bind authenticated uid in signed HttpOnly cookie so GitHub Setup URL updates (which may omit state) remain linked safely
+        const bindToken = signOAuthState(req.user!.uid, { provider: integration.provider });
+        res.cookie(INSTALL_BIND_COOKIE_NAME, bindToken, {
+          ...INSTALL_BIND_COOKIE_BASE,
+          maxAge: 15 * 60 * 1000,
+        });
+
         res.json({
           integration,
-          capabilities: buildCapabilities(),
+          capabilities: buildCapabilities(req),
         });
       } catch (err) {
         console.error('Failed to read GitHub integration status:', err);
@@ -509,24 +541,86 @@ export function createApp() {
     async (req: AuthenticatedRequest, res) => {
       const ghConfig = getGithubAppConfig();
       const scopeMode = req.body?.scopeMode === 'public' ? 'public' : 'full';
+      const connectMode = req.body?.mode === 'authorize' ? 'authorize' : 'install';
       const useGithubApp = Boolean(ghConfig.appConfigured);
 
-      if (!ghConfig.configured && !ghConfig.appConfigured) {
+      if (useGithubApp) {
+        if (!ghConfig.appSlugValid || !ghConfig.appSlug) {
+          res.status(400).json({
+            error:
+              ghConfig.appSlugError ||
+              'Invalid GITHUB_APP_SLUG. Use the lowercase GitHub App URL slug (e.g. "hackera-v2").',
+            invalidAppSlug: true,
+            capabilities: buildCapabilities(req),
+          });
+          return;
+        }
+        if (ghConfig.appIdError) {
+          res.status(400).json({
+            error: ghConfig.appIdError,
+            capabilities: buildCapabilities(req),
+          });
+          return;
+        }
+        if (ghConfig.appClientIdError) {
+          res.status(400).json({
+            error: ghConfig.appClientIdError,
+            invalidAppClientId: true,
+            capabilities: buildCapabilities(req),
+          });
+          return;
+        }
+        if (ghConfig.appPrivateKeyError) {
+          res.status(400).json({
+            error: ghConfig.appPrivateKeyError,
+            invalidAppPrivateKey: true,
+            capabilities: buildCapabilities(req),
+          });
+          return;
+        }
+        if (connectMode === 'authorize' && !(ghConfig.appClientId && ghConfig.appClientSecret)) {
+          res.status(400).json({
+            error:
+              'GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET are required to connect an existing GitHub App installation via OAuth.',
+            missingConfig: true,
+            capabilities: buildCapabilities(req),
+          });
+          return;
+        }
+        if (!(ghConfig.appId && ghConfig.privateKey) && !(ghConfig.appClientId && ghConfig.appClientSecret)) {
+          res.status(400).json({
+            error:
+              'GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY (or GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET) must be configured on this server to connect GitHub App installations.',
+            missingConfig: true,
+            capabilities: buildCapabilities(req),
+          });
+          return;
+        }
+      } else if (!ghConfig.oauthConfigured) {
         res.status(400).json({
           error:
-            'GitHub integration credentials are not configured on this server yet (GITHUB_APP_SLUG or GITHUB_APP_ID/GITHUB_APP_PRIVATE_KEY or GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET).',
-          capabilities: buildCapabilities(),
+            'GitHub integration credentials are not configured on this server yet (GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_SLUG, or GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET).',
+          missingConfig: true,
+          capabilities: buildCapabilities(req),
         });
         return;
       }
 
+      const startCorrelationId = createCorrelationId();
       try {
         await markGithubConnecting(req.user!.uid);
+        const resolvedAppUrl = resolveRequestAppUrl(req);
+        const callbackUrl = `${resolvedAppUrl}/api/integrations/github/callback`;
         const state = signOAuthState(req.user!.uid, {
           scopeMode,
           provider: useGithubApp ? 'github_app' : 'github_oauth',
+          redirectUri: callbackUrl,
         });
-        const callbackUrl = `${getAppUrl()}/api/integrations/github/callback`;
+        res.cookie(INSTALL_BIND_COOKIE_NAME, state, {
+          ...INSTALL_BIND_COOKIE_BASE,
+          maxAge: 15 * 60 * 1000,
+        });
+
         let authorizeUrl: string | null = null;
         if (ghConfig.clientId) {
           const params = new URLSearchParams({
@@ -542,14 +636,27 @@ export function createApp() {
           }
           authorizeUrl = `${GITHUB_AUTHORIZE_URL}?${params.toString()}`;
         }
-        const installUrl = ghConfig.appSlug
-          ? `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new?state=${encodeURIComponent(state)}`
-          : null;
+        const installUrl =
+          useGithubApp && ghConfig.appSlug
+            ? `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new?state=${encodeURIComponent(state)}`
+            : null;
+
+        logGithubDiag(startCorrelationId, 'info', 'github.connect.start', {
+          connectMode,
+          provider: useGithubApp ? 'github_app' : 'github_oauth',
+          resolvedAppUrl,
+          expectedRedirectUri: callbackUrl,
+          appSlug: ghConfig.appSlug,
+          hasAppId: Boolean(ghConfig.appId),
+          hasPrivateKey: Boolean(ghConfig.privateKey),
+          hasClientId: Boolean(ghConfig.clientId),
+          hasClientSecret: Boolean(ghConfig.clientSecret),
+        });
 
         recordServerAudit(
           req.user!.uid,
           'github.integration.start',
-          useGithubApp ? 'github_app' : `github_oauth:${scopeMode}`,
+          useGithubApp ? `github_app:${ghConfig.appSlug}` : `github_oauth:${scopeMode}`,
           'success',
           'Initiated GitHub authorization flow',
         );
@@ -561,8 +668,33 @@ export function createApp() {
           provider: useGithubApp ? 'github_app' : 'github_oauth',
         });
       } catch (err) {
-        console.error('Failed to initiate GitHub integration:', err);
+        await cancelGithubConnecting(req.user!.uid).catch(() => undefined);
+        const info = extractGithubErrorInfo(err);
+        logGithubDiag(startCorrelationId, 'error', 'github.connect.start_failed', {
+          category: info.category,
+          step: info.step,
+          message: info.sanitizedMessage,
+        });
         res.status(500).json({ error: 'Unable to initiate GitHub authorization.' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/integrations/github/connect/cancel',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        await cancelGithubConnecting(req.user!.uid);
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const session = getSessionInfo(sid);
+        const integration = await getSanitizedIntegrationStatus(req.user!.uid, session);
+        res.json({
+          integration,
+          capabilities: buildCapabilities(req),
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to reset GitHub connecting state.' });
       }
     },
   );
@@ -575,6 +707,7 @@ export function createApp() {
       '/api/github/callback/',
     ],
     async (req, res) => {
+      const correlationId = createCorrelationId();
       const code = typeof req.query['code'] === 'string' ? req.query['code'] : '';
       const state = typeof req.query['state'] === 'string' ? req.query['state'] : '';
       const queryInstId =
@@ -592,29 +725,192 @@ export function createApp() {
             ? req.query['error']
             : '';
 
+      const stateCheck = state
+        ? verifyOAuthStateDetailed(state)
+        : ({ valid: false as const, reason: 'missing' as const });
+      const rawBindCookie = req.cookies?.[INSTALL_BIND_COOKIE_NAME] as string | undefined;
+      const bindCheck = rawBindCookie
+        ? verifyOAuthStateDetailed(rawBindCookie)
+        : ({ valid: false as const, reason: 'missing' as const });
+      const verifiedState = stateCheck.valid ? stateCheck.data : null;
+      const verifiedBind = bindCheck.valid ? bindCheck.data : null;
+      const boundUid = verifiedState?.uid ?? verifiedBind?.uid ?? null;
+      const ghConfig = getGithubAppConfig();
+      const resolvedAppUrl = resolveRequestAppUrl(req);
+      const requestCallbackUrl = `${resolvedAppUrl}/api/integrations/github/callback`;
+      const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+      const existingSession = getSessionInfo(sid);
+
+      logGithubDiag(correlationId, 'info', 'github.callback.received', {
+        hasCode: Boolean(code),
+        hasState: Boolean(state),
+        hasInstallationId: Boolean(queryInstId),
+        installationId: /^\d+$/.test(queryInstId) ? queryInstId : queryInstId ? 'non_numeric' : null,
+        setupAction: setupAction || null,
+        hasOAuthError: Boolean(oauthError),
+        oauthErrorCode: oauthError ? oauthError.slice(0, 80) : null,
+        stateStatus: stateCheck.valid ? 'valid' : 'invalid',
+        stateReason: stateCheck.valid ? 'ok' : stateCheck.reason,
+        hasBindCookie: Boolean(rawBindCookie),
+        bindCookieStatus: bindCheck.valid ? 'valid' : bindCheck.reason,
+        hasSessionCookie: Boolean(existingSession),
+        uidPresent: Boolean(boundUid),
+        provider: verifiedState?.provider ?? verifiedBind?.provider ?? (ghConfig.appConfigured ? 'github_app' : 'github_oauth'),
+        resolvedAppUrl,
+        expectedRedirectUri: verifiedState?.redirectUri ?? requestCallbackUrl,
+        redirectUriMatches: verifiedState?.redirectUri ? verifiedState.redirectUri === requestCallbackUrl : true,
+        appConfigured: ghConfig.appConfigured,
+        hasAppId: Boolean(ghConfig.appId),
+        hasPrivateKey: Boolean(ghConfig.privateKey),
+        hasClientId: Boolean(ghConfig.clientId),
+        hasClientSecret: Boolean(ghConfig.clientSecret),
+      });
+
+      if (oauthError) {
+        res.clearCookie(INSTALL_BIND_COOKIE_NAME, INSTALL_BIND_COOKIE_BASE);
+        const safeErr = sanitizeGithubDiagnosticMessage(oauthError);
+        logGithubDiag(correlationId, 'warn', 'github.callback.oauth_error', {
+          category: 'oauth_provider_error',
+          step: 'oauth_code_exchange',
+          message: safeErr,
+        });
+        if (boundUid) {
+          await markGithubConnectionFailed(boundUid, safeErr, {
+            category: 'oauth_provider_error',
+            step: 'oauth_code_exchange',
+            correlationId,
+          }).catch(() => undefined);
+          recordServerAudit(
+            boundUid,
+            'github.integration.callback',
+            'oauth',
+            'denied',
+            safeErr,
+          );
+        }
+        const errRedirect = `/?integration=github&status=error&error=${encodeURIComponent(safeErr)}&errorCategory=oauth_provider_error&errorStep=oauth_code_exchange&correlationId=${encodeURIComponent(correlationId)}`;
+        res
+          .status(400)
+          .type('html')
+          .send(
+            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>GitHub authorization was not completed</h2><p>${escapeHtml(safeErr)}</p><p style="font-size:12px;color:#64748B;">Ref: ${escapeHtml(correlationId)}</p><a href="${errRedirect}">Return to HACKERA</a><script>(function(){var sent=false;try{if(window.opener&&window.opener!==window){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_INSTALLATION_RESULT', ok: false, error: safeErr, errorCategory: 'oauth_provider_error', errorStep: 'oauth_code_exchange', correlationId })},window.location.origin);sent=true;setTimeout(function(){window.close();},350);}}catch(e){}if(!sent||!window.opener){window.location.href=${safeInlineJson(errRedirect)};}})();</script></body></html>`,
+          );
+        return;
+      }
+
+      if (setupAction === 'request' && !queryInstId) {
+        res.clearCookie(INSTALL_BIND_COOKIE_NAME, INSTALL_BIND_COOKIE_BASE);
+        const requestMsg =
+          'GitHub App installation request was submitted to your organization administrator. Once approved, click Refresh or Connect GitHub.';
+        logGithubDiag(correlationId, 'info', 'github.callback.installation_requested', {
+          setupAction,
+          uidPresent: Boolean(boundUid),
+        });
+        if (boundUid) {
+          recordServerAudit(
+            boundUid,
+            'github.app.requested',
+            ghConfig.appSlug || 'github_app',
+            'success',
+            requestMsg,
+          );
+        }
+        res.type('html').send(`<!doctype html><html><body style="font-family:Inter,sans-serif;padding:32px;color:#25251F;background:#FFFFFF;text-align:center;"><h2>Approval Requested</h2><p>${escapeHtml(requestMsg)}</p><a href="/?integration=github&status=requested">Return to HACKERA</a><script>(function(){var sent=false;try{if(window.opener&&window.opener!==window){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_INSTALLATION_RESULT', ok: true, requested: true, setupAction: 'request', error: null })},window.location.origin);sent=true;setTimeout(function(){window.close();},350);}}catch(e){}if(!sent||!window.opener){window.location.href='/?integration=github&status=requested';}})();</script></body></html>`);
+        return;
+      }
+
       // Direct GitHub App installation callback (post-install Setup URL with installation_id)
       if (queryInstId) {
+        res.clearCookie(INSTALL_BIND_COOKIE_NAME, INSTALL_BIND_COOKIE_BASE);
         if (!/^\d+$/.test(queryInstId)) {
+          const invalidErr = 'Invalid GitHub App installation ID. Expected a numeric installation ID.';
+          logGithubDiag(correlationId, 'warn', 'github.install_callback.invalid_id', {
+            category: 'installation_verify_failed',
+            step: 'installation_verify',
+            message: invalidErr,
+          });
+          const errRedirect = `/?integration=github&status=error&error=${encodeURIComponent(invalidErr)}&errorCategory=installation_verify_failed&errorStep=installation_verify&correlationId=${encodeURIComponent(correlationId)}`;
           res
             .status(400)
             .type('html')
             .send(
-              `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:32px;"><h2>Invalid Installation ID</h2><p>Expected a numeric installation ID.</p><a href="/?integration=github&status=error">Return to HACKERA</a></body></html>`,
+              `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:32px;"><h2>Invalid Installation ID</h2><p>${escapeHtml(invalidErr)}</p><p style="font-size:12px;color:#64748B;">Ref: ${escapeHtml(correlationId)}</p><a href="${errRedirect}">Return to HACKERA</a><script>if(window.opener&&window.opener!==window){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_INSTALLATION_RESULT', ok: false, error: invalidErr, errorCategory: 'installation_verify_failed', errorStep: 'installation_verify', correlationId })},window.location.origin);}else{window.location.href=${safeInlineJson(errRedirect)};}</script></body></html>`,
             );
           return;
         }
 
-        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-        const session = getSessionInfo(sid);
-        const verifiedState = state ? verifyOAuthState(state) : null;
-        const targetUid = verifiedState?.uid ?? null;
+        // If GitHub also sent an OAuth `code` during installation, exchange it for user verification/session
+        let exchangedUserToken: string | null = existingSession?.accessToken ?? null;
+        if (code && ghConfig.clientId && ghConfig.clientSecret) {
+          try {
+            const tokenRes = await fetch(GITHUB_TOKEN_URL, {
+              method: 'POST',
+              headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                client_id: ghConfig.clientId,
+                client_secret: ghConfig.clientSecret,
+                code,
+                redirect_uri: verifiedState?.redirectUri ?? requestCallbackUrl,
+              }),
+              signal: AbortSignal.timeout(10_000),
+            });
+            const tokenBodyText = await tokenRes.text();
+            let tokenJson: {
+              access_token?: string;
+              scope?: string;
+              error?: string;
+            } = {};
+            try {
+              tokenJson = JSON.parse(tokenBodyText) as typeof tokenJson;
+            } catch {
+              logGithubDiag(correlationId, 'warn', 'github.install_callback.code_exchange_non_json', {
+                step: 'oauth_code_exchange',
+                githubStatus: tokenRes.status,
+              });
+            }
+            if (tokenRes.ok && tokenJson.access_token) {
+              exchangedUserToken = tokenJson.access_token;
+              const ghUser = await fetchGitHubUser(tokenJson.access_token).catch(() => null);
+              if (ghUser) {
+                const sessionId = crypto.randomBytes(32).toString('hex');
+                saveSessionToken(
+                  sessionId,
+                  tokenJson.access_token,
+                  ghUser.login,
+                  ghUser.avatar_url,
+                  tokenJson.scope || '',
+                );
+                res.cookie(SESSION_COOKIE_NAME, sessionId, {
+                  ...BASE_COOKIE_OPTIONS,
+                  maxAge: 7 * 24 * 60 * 60 * 1000,
+                });
+              }
+            } else if (!tokenRes.ok || tokenJson.error) {
+              logGithubDiag(correlationId, 'warn', 'github.install_callback.code_exchange_warn', {
+                step: 'oauth_code_exchange',
+                githubStatus: tokenRes.status,
+                oauthErrorCode: tokenJson.error || 'unknown',
+              });
+            }
+          } catch (err) {
+            logGithubDiag(correlationId, 'warn', 'github.install_callback.code_exchange_error', {
+              step: 'oauth_code_exchange',
+              message: err instanceof Error ? err.message : 'network error',
+            });
+          }
+        }
 
         try {
           const result = await verifyAndLinkGithubInstallation({
             installationId: queryInstId,
-            uid: targetUid,
+            uid: boundUid,
             state: state || null,
-            login: session?.githubLogin ?? null,
+            login: existingSession?.githubLogin ?? null,
+            userAccessToken: exchangedUserToken,
+            correlationId,
           });
 
           recordServerAudit(
@@ -622,9 +918,10 @@ export function createApp() {
             'github.app.installed',
             result.accountLogin,
             'success',
-            `Installation: ${result.installationId}, Repos: ${result.repoCount}`,
+            `Action: ${setupAction || 'install'}, Installation: ${result.installationId}, Repos: ${result.repoCount}`,
           );
 
+          const connectedRedirect = `/?integration=github&status=connected&setup_action=${encodeURIComponent(setupAction || 'install')}`;
           res.type('html').send(`<!doctype html><html>
 <head>
   <meta charset="utf-8" />
@@ -634,8 +931,8 @@ export function createApp() {
 <body style="font-family:Inter,sans-serif;padding:32px;color:#25251F;background:#FFFFFF;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:80vh;text-align:center;">
   <div style="max-width:440px;background:#F8FAFB;border:1px solid #E2E8F0;border-radius:16px;padding:32px;">
     <h2 style="margin:0 0 12px;font-size:20px;color:#1B4D3E;">GitHub App Connected</h2>
-    <p style="margin:0 0 20px;font-size:14px;color:#64748B;">Installation #${escapeHtml(queryInstId)} verified for @${escapeHtml(result.accountLogin)}. Returning to HACKERA…</p>
-    <a id="return-link" href="/?integration=github&status=connected" style="display:inline-block;background:#1B4D3E;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;">Return to HACKERA</a>
+    <p style="margin:0 0 20px;font-size:14px;color:#64748B;">Installation #${escapeHtml(queryInstId)} verified for @${escapeHtml(result.accountLogin)} (${result.repoCount} repositor${result.repoCount === 1 ? 'y' : 'ies'}). Returning to HACKERA…</p>
+    <a id="return-link" href="${connectedRedirect}" style="display:inline-block;background:#1B4D3E;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;">Return to HACKERA</a>
   </div>
   <script>
     (function() {
@@ -649,6 +946,7 @@ export function createApp() {
             setupAction: setupAction || 'install',
             login: result.accountLogin,
             state: result.state,
+            repoCount: result.repoCount,
           })}, window.location.origin);
           messageSent = true;
           setTimeout(function() { window.close(); }, 350);
@@ -657,18 +955,31 @@ export function createApp() {
 
       if (!messageSent || !window.opener) {
         setTimeout(function() {
-          window.location.href = '/?integration=github&status=connected';
-        }, 800);
+          window.location.href = ${safeInlineJson(connectedRedirect)};
+        }, 450);
       }
     })();
   </script>
 </body></html>`);
           return;
         } catch (err) {
-          const errMsg =
-            err instanceof Error
-              ? err.message
-              : 'Failed to verify GitHub App installation.';
+          const info = extractGithubErrorInfo(err);
+          logGithubDiag(correlationId, 'error', 'github.install_callback.failed', {
+            installationId: queryInstId,
+            category: info.category,
+            step: info.step,
+            httpStatus: info.httpStatus,
+            githubStatus: info.githubStatus,
+            message: info.sanitizedMessage,
+          });
+          if (boundUid) {
+            await markGithubConnectionFailed(boundUid, info.sanitizedMessage, {
+              category: info.category,
+              step: info.step,
+              correlationId,
+            }).catch(() => undefined);
+          }
+          const errRedirect = `/?integration=github&status=error&error=${encodeURIComponent(info.sanitizedMessage)}&errorCategory=${encodeURIComponent(info.category)}&errorStep=${encodeURIComponent(info.step)}&correlationId=${encodeURIComponent(correlationId)}`;
           res.status(400).type('html').send(`<!doctype html><html>
 <head>
   <meta charset="utf-8" />
@@ -678,84 +989,131 @@ export function createApp() {
 <body style="font-family:Inter,sans-serif;padding:32px;color:#25251F;background:#FFFFFF;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:80vh;text-align:center;">
   <div style="max-width:440px;background:#FFF1F2;border:1px solid #FECDD3;border-radius:16px;padding:32px;">
     <h2 style="margin:0 0 12px;font-size:20px;color:#9F1239;">Installation Failed</h2>
-    <p style="margin:0 0 20px;font-size:14px;color:#881337;">${escapeHtml(errMsg)}</p>
-    <a href="/?integration=github&status=error" style="display:inline-block;background:#9F1239;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;">Return to HACKERA</a>
+    <p style="margin:0 0 8px;font-size:12px;font-weight:600;color:#881337;">Failed step: ${escapeHtml(formatStepLabel(info.step))}</p>
+    <p style="margin:0 0 16px;font-size:14px;color:#881337;">${escapeHtml(info.sanitizedMessage)}</p>
+    <p style="margin:0 0 16px;font-size:11px;color:#9F1239;">Ref: ${escapeHtml(correlationId)} (${escapeHtml(info.category)})</p>
+    <a href="${errRedirect}" style="display:inline-block;background:#9F1239;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;">Return to HACKERA</a>
   </div>
   <script>
-    if (window.opener && window.opener !== window) {
-      window.opener.postMessage(${safeInlineJson({
-        type: 'GITHUB_APP_INSTALLATION_RESULT',
-        ok: false,
-        error: errMsg,
-      })}, window.location.origin);
-    }
+    (function() {
+      var sent = false;
+      try {
+        if (window.opener && window.opener !== window) {
+          window.opener.postMessage(${safeInlineJson({
+            type: 'GITHUB_APP_INSTALLATION_RESULT',
+            ok: false,
+            error: info.sanitizedMessage,
+            errorCategory: info.category,
+            errorStep: info.step,
+            correlationId,
+          })}, window.location.origin);
+          sent = true;
+        }
+      } catch (e) {}
+      if (!sent || !window.opener) {
+        setTimeout(function() { window.location.href = ${safeInlineJson(errRedirect)}; }, 800);
+      }
+    })();
   </script>
 </body></html>`);
           return;
         }
       }
 
-      const verifiedState = state ? verifyOAuthState(state) : null;
-
-      if (oauthError) {
-        if (verifiedState) {
-          await markGithubConnectionFailed(verifiedState.uid, oauthError).catch(() => undefined);
-          recordServerAudit(
-            verifiedState.uid,
-            'github.integration.callback',
-            'oauth',
-            'denied',
-            oauthError,
-          );
-        }
-        res
-          .status(400)
-          .type('html')
-          .send(
-            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>GitHub authorization was not completed</h2><p>${escapeHtml(oauthError)}</p><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: oauthError })},window.location.origin);}</script></body></html>`,
-          );
-        return;
-      }
+      res.clearCookie(INSTALL_BIND_COOKIE_NAME, INSTALL_BIND_COOKIE_BASE);
 
       if (!code || !state || !verifiedState) {
-        const msg = 'Missing, expired, or invalid GitHub authorization state.';
+        const stateExpired = !stateCheck.valid && stateCheck.reason === 'expired';
+        const category = !code
+          ? 'oauth_code_rejected'
+          : stateExpired
+            ? 'oauth_state_expired'
+            : 'oauth_state_invalid';
+        const msg = !code
+          ? 'GitHub callback did not include an authorization code.'
+          : stateExpired
+            ? 'GitHub authorization state expired (over 15 minutes). Please start the connection again.'
+            : 'Missing or invalid GitHub authorization state. Please restart the GitHub connection.';
+        logGithubDiag(correlationId, 'warn', 'github.callback.state_rejected', {
+          category,
+          step: 'state_validation',
+          stateStatus: stateCheck.valid ? 'valid' : 'invalid',
+          stateReason: stateCheck.valid ? 'ok' : stateCheck.reason,
+          hasCode: Boolean(code),
+          uidPresent: Boolean(boundUid),
+          message: msg,
+        });
+        if (boundUid) {
+          await markGithubConnectionFailed(boundUid, msg, {
+            category,
+            step: 'state_validation',
+            correlationId,
+          }).catch(() => undefined);
+        }
+        const errRedirect = `/?integration=github&status=error&error=${encodeURIComponent(msg)}&errorCategory=${encodeURIComponent(category)}&errorStep=state_validation&correlationId=${encodeURIComponent(correlationId)}`;
         res
           .status(400)
           .type('html')
           .send(
-            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>Authorization expired or invalid</h2><p>${escapeHtml(msg)}</p><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg })},window.location.origin);}</script></body></html>`,
+            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>Authorization expired or invalid</h2><p>${escapeHtml(msg)}</p><p style="font-size:12px;color:#64748B;">Ref: ${escapeHtml(correlationId)} (${escapeHtml(category)})</p><a href="${errRedirect}">Return to HACKERA</a><script>if(window.opener&&window.opener!==window){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg, errorCategory: category, errorStep: 'state_validation', correlationId })},window.location.origin);}else{window.location.href=${safeInlineJson(errRedirect)};}</script></body></html>`,
           );
         return;
       }
 
-      const ghConfig = getGithubAppConfig();
       if (!ghConfig.configured || !ghConfig.clientId || !ghConfig.clientSecret) {
-        const msg = 'GitHub integration is not configured on this server.';
-        await markGithubConnectionFailed(verifiedState.uid, msg).catch(() => undefined);
+        const msg =
+          ghConfig.appClientIdError ||
+          'GitHub OAuth client credentials (GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET) are missing on this server.';
+        logGithubDiag(correlationId, 'error', 'github.callback.missing_oauth_creds', {
+          category: 'oauth_credentials_missing',
+          step: 'oauth_code_exchange',
+          hasClientId: Boolean(ghConfig.clientId),
+          hasClientSecret: Boolean(ghConfig.clientSecret),
+          message: msg,
+        });
+        await markGithubConnectionFailed(verifiedState.uid, msg, {
+          category: 'oauth_credentials_missing',
+          step: 'oauth_code_exchange',
+          correlationId,
+        }).catch(() => undefined);
+        const errRedirect = `/?integration=github&status=error&error=${encodeURIComponent(msg)}&errorCategory=oauth_credentials_missing&errorStep=oauth_code_exchange&correlationId=${encodeURIComponent(correlationId)}`;
         res
           .status(500)
           .type('html')
-          .send(`<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;"><h2>${escapeHtml(msg)}</h2></body></html>`);
+          .send(`<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;"><h2>${escapeHtml(msg)}</h2><p style="font-size:12px;color:#64748B;">Ref: ${escapeHtml(correlationId)}</p><a href="${errRedirect}">Return to HACKERA</a><script>if(window.opener&&window.opener!==window){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg, errorCategory: 'oauth_credentials_missing', errorStep: 'oauth_code_exchange', correlationId })},window.location.origin);}else{window.location.href=${safeInlineJson(errRedirect)};}</script></body></html>`);
         return;
       }
 
-      try {
-        const tokenRes = await fetch(GITHUB_TOKEN_URL, {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            client_id: ghConfig.clientId,
-            client_secret: ghConfig.clientSecret,
-            code,
-            redirect_uri: `${getAppUrl()}/api/integrations/github/callback`,
-          }),
-          signal: AbortSignal.timeout(10_000),
-        });
+      const tokenExchangeRedirectUri = verifiedState.redirectUri || requestCallbackUrl;
 
-        const tokenJson = (await tokenRes.json()) as {
+      try {
+        let tokenRes: Response;
+        try {
+          tokenRes = await fetch(GITHUB_TOKEN_URL, {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              client_id: ghConfig.clientId,
+              client_secret: ghConfig.clientSecret,
+              code,
+              redirect_uri: tokenExchangeRedirectUri,
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+        } catch (err) {
+          throw new GithubIntegrationError({
+            category: 'oauth_token_exchange_failed',
+            step: 'oauth_code_exchange',
+            message: `Network error contacting GitHub during OAuth code exchange: ${err instanceof Error ? err.message : 'timeout'}`,
+            httpStatus: 502,
+          });
+        }
+
+        const tokenRawBody = await tokenRes.text().catch(() => '');
+        let tokenJson: {
           access_token?: string;
           refresh_token?: string;
           expires_in?: number;
@@ -764,32 +1122,188 @@ export function createApp() {
           error?: string;
           error_description?: string;
         };
+        try {
+          tokenJson = JSON.parse(tokenRawBody) as typeof tokenJson;
+        } catch {
+          throw new GithubIntegrationError({
+            category: 'oauth_token_exchange_failed',
+            step: 'oauth_code_exchange',
+            message: `GitHub OAuth token endpoint returned a non-JSON response (HTTP ${tokenRes.status}).`,
+            httpStatus: 502,
+            githubStatus: tokenRes.status,
+          });
+        }
 
         if (!tokenRes.ok || !tokenJson.access_token) {
-          const msg =
+          const ghErrCode = tokenJson.error || '';
+          const category =
+            ghErrCode === 'incorrect_client_credentials'
+              ? 'oauth_credentials_rejected'
+              : ghErrCode === 'redirect_uri_mismatch'
+                ? 'oauth_redirect_uri_mismatch'
+                : 'oauth_code_rejected';
+          const msg = sanitizeGithubDiagnosticMessage(
             tokenJson.error_description ||
-            tokenJson.error ||
-            'GitHub rejected the authorization code.';
-          await markGithubConnectionFailed(verifiedState.uid, msg).catch(() => undefined);
-          res
-            .status(400)
-            .type('html')
-            .send(
-              `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>GitHub connection failed</h2><p>${escapeHtml(msg)}</p><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg })},window.location.origin);}</script></body></html>`,
-            );
+              tokenJson.error ||
+              `GitHub rejected the authorization code (HTTP ${tokenRes.status}).`,
+          );
+          throw new GithubIntegrationError({
+            category,
+            step: 'oauth_code_exchange',
+            message: msg,
+            httpStatus: 400,
+            githubStatus: tokenRes.status,
+          });
+        }
+
+        logGithubDiag(correlationId, 'info', 'github.oauth.code_exchanged', {
+          step: 'oauth_code_exchange',
+          githubStatus: tokenRes.status,
+          provider: verifiedState.provider ?? 'unknown',
+        });
+
+        const effectiveProvider =
+          verifiedState.provider === 'github_app'
+            ? 'github_app'
+            : verifiedState.provider === 'github_oauth' || verifiedState.provider === 'oauth'
+              ? 'github_oauth'
+              : ghConfig.appConfigured
+                ? 'github_app'
+                : 'github_oauth';
+
+        if (effectiveProvider === 'github_app') {
+          if (ghConfig.appIdError) {
+            throw new GithubIntegrationError({
+              category: 'app_config_invalid',
+              step: 'app_jwt_sign',
+              message: ghConfig.appIdError,
+              httpStatus: 400,
+            });
+          }
+          if (ghConfig.appPrivateKeyError) {
+            throw new GithubIntegrationError({
+              category: 'app_private_key_invalid',
+              step: 'app_jwt_sign',
+              message: ghConfig.appPrivateKeyError,
+              httpStatus: 500,
+            });
+          }
+          if (!ghConfig.appId || !ghConfig.privateKey) {
+            throw new GithubIntegrationError({
+              category: 'app_config_invalid',
+              step: 'app_jwt_sign',
+              message:
+                'GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY must be configured on the server to verify GitHub App installations and create installation access tokens.',
+              httpStatus: 500,
+            });
+          }
+
+          // Inspect user & existing installations WITHOUT prematurely marking the integration connected
+          const userAuth = await inspectGithubAppUserAuthorization({
+            accessToken: tokenJson.access_token,
+            scope: tokenJson.scope ?? null,
+            correlationId,
+          });
+
+          if (!userAuth.installationId) {
+            if (ghConfig.appSlug) {
+              const nextState = signOAuthState(verifiedState.uid, {
+                provider: 'github_app',
+                redirectUri: tokenExchangeRedirectUri,
+              });
+              res.cookie(INSTALL_BIND_COOKIE_NAME, nextState, {
+                ...INSTALL_BIND_COOKIE_BASE,
+                maxAge: 15 * 60 * 1000,
+              });
+              const installUrl = `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new?state=${encodeURIComponent(nextState)}`;
+              logGithubDiag(correlationId, 'info', 'github.app.redirect_to_install', {
+                step: 'installation_discovery',
+                appSlug: ghConfig.appSlug,
+              });
+              res.type('html').send(`<!doctype html><html>
+  <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
+    <p>GitHub authorized for @${escapeHtml(userAuth.login)}. Redirecting to install GitHub App on your repositories…</p>
+    <script>
+      if (window.opener && window.opener !== window) {
+        window.opener.postMessage(${safeInlineJson({
+          type: 'GITHUB_APP_OAUTH_RESULT',
+          ok: true,
+          state: 'connecting',
+          login: userAuth.login,
+          needsInstallation: true,
+        })}, window.location.origin);
+      }
+      window.location.href = ${safeInlineJson(installUrl)};
+    </script>
+  </body></html>`);
+              return;
+            }
+            throw new GithubIntegrationError({
+              category: 'installation_not_installed',
+              step: 'installation_discovery',
+              message:
+                'GitHub account authorized, but no active installation for Hackera v2 was found on your GitHub account.',
+              httpStatus: 400,
+            });
+          }
+
+          const linked = await verifyAndLinkGithubInstallation({
+            installationId: userAuth.installationId,
+            uid: verifiedState.uid,
+            state,
+            login: userAuth.login,
+            userAccessToken: tokenJson.access_token,
+            correlationId,
+          });
+
+          const sessionId = crypto.randomBytes(32).toString('hex');
+          saveSessionToken(
+            sessionId,
+            tokenJson.access_token,
+            linked.accountLogin,
+            userAuth.avatarUrl || '',
+            userAuth.scopeText,
+          );
+          res.cookie(SESSION_COOKIE_NAME, sessionId, {
+            ...BASE_COOKIE_OPTIONS,
+            maxAge: 7 * 24 * 60 * 60 * 1000,
+          });
+
+          recordServerAudit(
+            verifiedState.uid,
+            'github.integration.connected',
+            linked.accountLogin,
+            'success',
+            `State: ${linked.state}, Installation: ${linked.installationId}`,
+          );
+
+          const connectedRedirect = '/?integration=github&status=connected';
+          res.type('html').send(`<!doctype html><html>
+  <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
+    <p>GitHub authorized for @${escapeHtml(linked.accountLogin)}. Returning to HACKERA…</p>
+    <a href="${connectedRedirect}">Return to HACKERA</a>
+    <script>
+      if (window.opener && window.opener !== window) {
+        window.opener.postMessage(${safeInlineJson({
+          type: 'GITHUB_APP_OAUTH_RESULT',
+          ok: true,
+          state: linked.state,
+          login: linked.accountLogin,
+          installationId: linked.installationId,
+        })}, window.location.origin);
+        window.close();
+      } else {
+        window.location.href = ${safeInlineJson(connectedRedirect)};
+      }
+    </script>
+  </body></html>`);
           return;
         }
 
+        // OAuth fallback mode (pure GitHub OAuth app)
         const authResult = await completeGithubAppAuthorization({
           uid: verifiedState.uid,
-          provider:
-            verifiedState.provider === 'github_app'
-              ? 'github_app'
-              : verifiedState.provider === 'github_oauth' || verifiedState.provider === 'oauth'
-                ? 'github_oauth'
-                : ghConfig.appConfigured
-                  ? 'github_app'
-                  : 'github_oauth',
+          provider: 'github_oauth',
           accessToken: tokenJson.access_token,
           refreshToken: tokenJson.refresh_token ?? null,
           expiresIn: typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : null,
@@ -798,10 +1312,9 @@ export function createApp() {
               ? tokenJson.refresh_token_expires_in
               : null,
           scope: tokenJson.scope ?? null,
-          installationId: queryInstId || null,
+          installationId: null,
         });
 
-        // Also populate HACKERA cookie session so /api/github/* routes work seamlessly
         const sessionId = crypto.randomBytes(32).toString('hex');
         saveSessionToken(
           sessionId,
@@ -823,33 +1336,13 @@ export function createApp() {
           `State: ${authResult.state}, Installation: ${authResult.installationId || 'none'}`,
         );
 
-        // If app is not installed yet on GitHub and we have an appSlug, redirect popup to installation page
-        if (!authResult.installationId && ghConfig.appSlug) {
-          const installUrl = `https://github.com/apps/${encodeURIComponent(ghConfig.appSlug)}/installations/new`;
-          res.type('html').send(`<!doctype html><html>
-  <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
-    <p>GitHub authorized for @${escapeHtml(authResult.login)}. Redirecting to select repositories for Hackera v2…</p>
-    <script>
-      if (window.opener) {
-        window.opener.postMessage(${safeInlineJson({
-          type: 'GITHUB_APP_OAUTH_RESULT',
-          ok: true,
-          state: authResult.state,
-          login: authResult.login,
-          needsInstallation: true,
-        })}, window.location.origin);
-      }
-      window.location.href = ${safeInlineJson(installUrl)};
-    </script>
-  </body></html>`);
-          return;
-        }
-
+        const connectedRedirect = '/?integration=github&status=connected';
         res.type('html').send(`<!doctype html><html>
   <body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;">
     <p>GitHub authorized for @${escapeHtml(authResult.login)}. Returning to HACKERA…</p>
+    <a href="${connectedRedirect}">Return to HACKERA</a>
     <script>
-      if (window.opener) {
+      if (window.opener && window.opener !== window) {
         window.opener.postMessage(${safeInlineJson({
           type: 'GITHUB_APP_OAUTH_RESULT',
           ok: true,
@@ -859,19 +1352,32 @@ export function createApp() {
         })}, window.location.origin);
         window.close();
       } else {
-        window.location.href = '/';
+        window.location.href = ${safeInlineJson(connectedRedirect)};
       }
     </script>
   </body></html>`);
       } catch (err) {
-        console.error('GitHub App OAuth callback failed:', err);
-        const msg = 'Unable to complete GitHub authorization.';
-        await markGithubConnectionFailed(verifiedState.uid, msg).catch(() => undefined);
+        const info = extractGithubErrorInfo(err);
+        logGithubDiag(correlationId, 'error', 'github.callback.failed', {
+          step: info.step,
+          category: info.category,
+          httpStatus: info.httpStatus,
+          githubStatus: info.githubStatus,
+          errorName: info.errorName,
+          message: info.sanitizedMessage,
+        });
+        await markGithubConnectionFailed(verifiedState.uid, info.sanitizedMessage, {
+          category: info.category,
+          step: info.step,
+          correlationId,
+        }).catch(() => undefined);
+        const errRedirect = `/?integration=github&status=error&error=${encodeURIComponent(info.sanitizedMessage)}&errorCategory=${encodeURIComponent(info.category)}&errorStep=${encodeURIComponent(info.step)}&correlationId=${encodeURIComponent(correlationId)}`;
+        const httpStatus = info.httpStatus >= 400 && info.httpStatus < 600 ? info.httpStatus : 500;
         res
-          .status(500)
+          .status(httpStatus)
           .type('html')
           .send(
-            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>${escapeHtml(msg)}</h2><script>if(window.opener){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: msg })},window.location.origin);}</script></body></html>`,
+            `<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px;color:#25251F;background:#FFFFFF;"><h2>GitHub authorization failed</h2><p style="font-size:12px;font-weight:600;color:#9F1239;">Failed step: ${escapeHtml(formatStepLabel(info.step))}</p><p>${escapeHtml(info.sanitizedMessage)}</p><p style="font-size:12px;color:#64748B;">Ref: ${escapeHtml(correlationId)} (${escapeHtml(info.category)})</p><a href="${errRedirect}">Return to HACKERA</a><script>if(window.opener&&window.opener!==window){window.opener.postMessage(${safeInlineJson({ type: 'GITHUB_APP_OAUTH_RESULT', ok: false, error: info.sanitizedMessage, errorCategory: info.category, errorStep: info.step, correlationId })},window.location.origin);}else{window.location.href=${safeInlineJson(errRedirect)};}</script></body></html>`,
           );
       }
     },
@@ -2101,7 +2607,7 @@ export function createApp() {
 
   // 10. Direct GitHub Pull Request — requires explicit human approval
   app.post('/api/github/pull-request', requireFirebaseAuth, apiLimiter, async (req: AuthenticatedRequest, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
+    if (!isAllowedRequestOrigin(req.headers.origin, req)) {
       recordServerAudit(req.user!.uid, 'github.pr.create', 'origin', 'denied', 'Origin mismatch');
       res.status(403).json({ error: 'Forbidden origin' });
       return;
@@ -2201,6 +2707,6 @@ async function startServer() {
   });
 }
 
-if (process.env['NODE_ENV'] !== 'test') {
+if (process.env['NODE_ENV'] !== 'test' && !process.env['VITEST']) {
   startServer();
 }
